@@ -7,10 +7,13 @@ mod inventory;
 mod journal;
 mod jview;
 mod lock;
+mod method;
 mod ollama;
 mod ops;
+mod plat;
 mod progress;
 mod report;
+mod share;
 mod sniff;
 mod sources;
 mod store;
@@ -19,6 +22,7 @@ mod undo;
 mod walker;
 
 use anyhow::{bail, Result};
+use method::{MethodChoice, Policy};
 use ops::Ops;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -57,7 +61,8 @@ struct ScanArgs {
     /// Extra directory pattern to prune (repeatable): a name, or trailing path like Library/Caches/foo*.
     #[arg(long, value_name = "PATTERN")]
     prune: Vec<String>,
-    /// Do not use the built-in prune list (.git, node_modules, target, ...).
+    /// Do not use the built-in prune list (.git, node_modules, target, ...; on Windows also the
+    /// system directories, AppData\\Local\\Temp and the recycle bin).
     #[arg(long)]
     no_default_prune: bool,
     /// Hash every file instead of only files whose size collides.
@@ -98,14 +103,20 @@ enum Cmd {
         #[arg(long, default_value_t = 40)]
         top: usize,
     },
-    /// Replace exact-duplicate files with copy-on-write clones. DRY-RUN unless --apply.
+    /// Replace exact-duplicate files with copy-on-write clones, or hard links where a volume cannot clone. DRY-RUN unless --apply.
     Dedup {
         #[command(flatten)]
         scan: ScanArgs,
         /// Actually perform the plan (default: print it only).
         #[arg(long)]
         apply: bool,
-        /// Permit hard links when the filesystem cannot clone. Linked paths then share writes.
+        /// auto: clone where the volume can; else a hard link, but only when every file of the pair
+        /// is write-once content-addressed data (store objects, Ollama blobs, Hugging Face cache
+        /// files), else skip. clone: clones only. hardlink: hard links only, for any file.
+        #[arg(long, value_enum, default_value = "auto")]
+        method: MethodChoice,
+        /// Alias that widens `--method auto`: also hard-link files that are NOT content-addressed
+        /// (LM Studio files, loose files) where the volume cannot clone. Linked paths then share writes.
         #[arg(long)]
         allow_hardlink: bool,
         /// Skip the pre-swap re-hash of keeper and target (the re-stat still happens).
@@ -135,7 +146,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: StoreCmd,
     },
-    /// Expose a stored model to another app by cloning it into place. DRY-RUN unless --apply.
+    /// Expose a stored model to another app by cloning (or hard-linking) it into place. DRY-RUN unless --apply.
     Link {
         /// Object hash prefix (4+ hex chars) or a model name from `store ls`.
         query: String,
@@ -149,6 +160,13 @@ enum Cmd {
         /// File name (lmstudio, path) or model name (ollama).
         #[arg(long)]
         name: Option<String>,
+        /// auto (default): clone where the volume can; else a hard link for Ollama (its blobs are
+        /// content-addressed) and, for lmstudio and path: targets, only with --allow-hardlink.
+        #[arg(long, value_enum, default_value = "auto")]
+        method: MethodChoice,
+        /// Alias that widens `--method auto` to lmstudio and path: targets.
+        #[arg(long)]
+        allow_hardlink: bool,
         #[arg(long)]
         apply: bool,
         #[arg(long)]
@@ -250,20 +268,20 @@ fn parse_size(s: &str) -> Result<u64, String> {
     num.trim().parse::<f64>().map(|n| (n * mult) as u64).map_err(|_| format!("bad size '{s}'"))
 }
 
-fn build_inventory(a: &ScanArgs, progress: &progress::Progress) -> inventory::Inventory {
+fn build_inventory(a: &ScanArgs, progress: &progress::Progress, store: &store::Store) -> inventory::Inventory {
     let mut roots = a.path.clone();
     if !a.root_only {
         roots.insert(0, sources::home());
     }
     let mut patterns: Vec<String> =
-        if a.no_default_prune { vec![] } else { walker::DEFAULT_PRUNE.iter().map(|s| s.to_string()).collect() };
+        if a.no_default_prune { vec![] } else { walker::default_prune() };
     patterns.extend(a.prune.clone());
     // 1. generic core
     let wc = walker::WalkConfig { roots, min_size: a.min_size, prune: patterns, keep_unknown: a.verbose };
     let walked = if a.sequential_walk { walker::walk_sequential_with(&wc, progress) } else { walker::walk_with(&wc, progress) };
     let mut inv = inventory::Inventory::from_walk(walked);
     // 2. optional app plugins annotate what the core found
-    for src in sources::default_sources() {
+    for src in sources::default_sources(&store.root) {
         src.annotate(&mut inv);
     }
     // 3. size buckets, hashing, duplicates
@@ -295,8 +313,13 @@ fn main() -> Result<()> {
             if a.root_only && a.path.is_empty() {
                 bail!("--root-only needs at least one --path");
             }
-            let inv = build_inventory(&a, &progress);
-            let rep = report::build(&inv);
+            let inv = build_inventory(&a, &progress, &store);
+            let mut rep = report::build(&inv);
+            rep.volumes = report::volumes(&inv, &real);
+            if !rep.exact_duplicates.is_empty() {
+                let plan = dedup::build_plan(&inv, &env, &real, &Policy::auto(), a.min_size);
+                report::attach_plan(&mut rep, &plan);
+            }
             if a.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
@@ -313,7 +336,7 @@ fn main() -> Result<()> {
                     bail!("--root-only needs at least one --path");
                 }
                 scan.hash_all = true;
-                let inv = build_inventory(&scan, &progress);
+                let inv = build_inventory(&scan, &progress, &store);
                 eprintln!("scan + hash: {:.1}s ({} files)", t0.elapsed().as_secs_f64(), inv.files.len());
                 analyze::run(analyze::files_from_inventory(&inv), None, &cfg)?
             } else {
@@ -346,13 +369,13 @@ fn main() -> Result<()> {
                 println!("Total wall time: {:.1}s", t0.elapsed().as_secs_f64());
             }
         }
-        Cmd::Dedup { scan, apply, allow_hardlink, trust_cache } => {
+        Cmd::Dedup { scan, apply, method, allow_hardlink, trust_cache } => {
             if scan.root_only && scan.path.is_empty() {
                 bail!("--root-only needs at least one --path");
             }
             let _lock = if apply { Some(lock_and_recover(&env)?) } else { None };
-            let inv = build_inventory(&scan, &progress);
-            let mut plan = dedup::build_plan(&inv, &env, &real, allow_hardlink, scan.min_size);
+            let inv = build_inventory(&scan, &progress, &store);
+            let mut plan = dedup::build_plan(&inv, &env, &real, &Policy::new(method, allow_hardlink), scan.min_size);
             if apply {
                 dedup::apply(&mut plan, &env, &real, &dedup::ApplyOptions { trust_cache, crash: None })?;
             }
@@ -404,16 +427,17 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Store { cmd } => store_cmd(cmd, &store, &env, &real, &progress)?,
-        Cmd::Link { query, to, publisher, repo, name, apply, json } => {
+        Cmd::Link { query, to, publisher, repo, name, method, allow_hardlink, apply, json } => {
             let target = store::link::parse_target(&to)?;
             let _lock = if apply { Some(lock_and_recover(&env)?) } else { None };
             let mut reg = store.load()?;
             let ollama = ollama::RealOllama::from_env();
             let lm = sources::home().join(".lmstudio/models");
             let opts = store::link::LinkOpts { publisher, repo, name };
-            let mut plan = store::link::plan(&reg, &store, &real, &ollama, &query, &target, &opts, &lm)?;
+            let policy = Policy::new(method, allow_hardlink);
+            let mut plan = store::link::plan(&reg, &store, &real, &ollama, &query, &target, &opts, &policy, &lm)?;
             if apply {
-                let cx = store::link::Ctx { store: &store, env: &env, ops: &real, ollama: &ollama };
+                let cx = store::link::Ctx { store: &store, env: &env, ops: &real, ollama: &ollama, policy };
                 store::link::apply(&mut plan, &mut reg, &cx)?;
             }
             if json {
@@ -460,7 +484,7 @@ fn main() -> Result<()> {
             // Plugins find partial downloads directly; no filesystem walk is needed.
             let empty = walker::Walked { files: vec![], unknown_large: vec![], stats: Default::default() };
             let mut inv = inventory::Inventory::from_walk(empty);
-            for src in sources::default_sources() {
+            for src in sources::default_sources(&store.root) {
                 src.annotate(&mut inv);
             }
             let now_ns = journal::now_ms() as i64 * 1_000_000;
@@ -491,7 +515,7 @@ fn store_cmd(cmd: StoreCmd, store: &store::Store, env: &journal::Env, real: &ops
             scan.hash_all = true;
             let _lock = if apply { Some(lock_and_recover(env)?) } else { None };
             let mut reg = store.load()?;
-            let inv = build_inventory(&scan, progress);
+            let inv = build_inventory(&scan, progress, store);
             let mut plan = store::import::plan(&inv, store, &reg, real);
             if apply {
                 store::import::apply(&mut plan, store, &mut reg, env, real, &store::import::ImportOptions { trust_cache, crash: None })?;

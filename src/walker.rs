@@ -1,13 +1,13 @@
 //! Generic core: walk roots, stat-qualify by size, sniff by content. Knows nothing about apps.
 use crate::formats;
 use crate::inventory::PhysFile;
+use crate::plat;
 use crate::progress::Progress;
 use crate::sniff;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +29,11 @@ pub const DEFAULT_PRUNE: &[&str] = &[
     "Library/Mobile Documents",
     "Library/CloudStorage",
 ];
+
+/// The built-in prune list plus the OS's own noise (Windows: system directories, temp, recycle bin).
+pub fn default_prune() -> Vec<String> {
+    DEFAULT_PRUNE.iter().map(|s| s.to_string()).chain(plat::system_prune_patterns()).collect()
+}
 
 pub struct WalkConfig {
     pub roots: Vec<PathBuf>,
@@ -79,9 +84,38 @@ fn glob(pat: &str, s: &str) -> bool {
     true
 }
 
+fn norm(s: &str, windows: bool) -> String {
+    if windows {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// `C:\...` or `C:/...`: a Windows drive-absolute path.
+fn drive_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
 pub fn is_pruned(path: &Path, patterns: &[String]) -> bool {
-    let comps: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    is_pruned_with(path, patterns, cfg!(windows))
+}
+
+/// `windows`: compare without regard to case, accept backslashes in patterns, and let a
+/// drive-absolute pattern (the Windows system directories) name exactly that directory.
+fn is_pruned_with(path: &Path, patterns: &[String], windows: bool) -> bool {
+    let comps: Vec<String> = if windows {
+        path.to_string_lossy().split(['\\', '/']).filter(|c| !c.is_empty()).map(|c| norm(c, true)).collect()
+    } else {
+        path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
+    };
     patterns.iter().any(|pat| {
+        if windows && drive_absolute(pat) {
+            let trim = |s: String| s.trim_end_matches(['\\', '/']).replace('/', "\\");
+            return trim(norm(&path.to_string_lossy(), true)) == trim(norm(pat, true));
+        }
+        let pat = norm(&if windows { pat.replace('\\', "/") } else { pat.clone() }, windows);
         let pc: Vec<&str> = pat.split('/').filter(|c| !c.is_empty()).collect();
         !pc.is_empty()
             && comps.len() >= pc.len()
@@ -89,28 +123,20 @@ pub fn is_pruned(path: &Path, patterns: &[String]) -> bool {
     })
 }
 
-#[cfg(target_os = "macos")]
+/// A cloud placeholder (macOS dataless file, OneDrive recall-on-access file): reading it
+/// would download it.
 pub(crate) fn dataless(md: &fs::Metadata) -> bool {
-    use std::os::macos::fs::MetadataExt as _;
-    md.st_flags() & 0x4000_0000 != 0 // SF_DATALESS: cloud placeholder, reading would download it
-}
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn dataless(_: &fs::Metadata) -> bool {
-    false
+    plat::dataless(md)
 }
 
-fn mtime_ns(md: &fs::Metadata) -> i64 {
-    md.mtime() * 1_000_000_000 + md.mtime_nsec()
-}
-
-fn blank(canonical: PathBuf, md: &fs::Metadata, size: u64, path: PathBuf) -> PhysFile {
+fn blank(canonical: PathBuf, st: &plat::Stat, size: u64, path: PathBuf) -> PhysFile {
     PhysFile {
         canonical,
         paths: vec![path],
-        dev: md.dev(),
-        ino: md.ino(),
+        dev: st.dev,
+        ino: st.ino,
         size,
-        mtime_ns: mtime_ns(md),
+        mtime_ns: st.mtime_ns,
         is_dir: false,
         format: String::new(),
         confidence: String::new(),
@@ -119,12 +145,13 @@ fn blank(canonical: PathBuf, md: &fs::Metadata, size: u64, path: PathBuf) -> Phy
         app_hint: None,
         flags: BTreeSet::new(),
         hash: None,
+        share: None,
     }
 }
 
 /// Canonicalized roots with any root nested inside another one dropped.
 fn effective_roots(cfg: &WalkConfig) -> Vec<PathBuf> {
-    let canon_roots: Vec<PathBuf> = cfg.roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+    let canon_roots: Vec<PathBuf> = cfg.roots.iter().filter_map(|r| plat::canonicalize(r).ok()).collect();
     canon_roots
         .iter()
         .enumerate()
@@ -286,9 +313,13 @@ pub fn walk_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
     for (path, md, is_coreml) in cands {
         progress.sniff_inc();
         stats.candidates += 1;
-        let key = (md.dev(), md.ino());
+        let Ok(st) = plat::stat_of(&md, &path, true) else {
+            stats.errors += 1;
+            continue;
+        };
+        let key = st.identity();
         if is_coreml {
-            let mut pf = blank(path.clone(), &md, coreml_size[&path], path);
+            let mut pf = blank(path.clone(), &st, coreml_size[&path], path);
             pf.is_dir = true;
             pf.format = "coreml".into();
             pf.confidence = "medium".into();
@@ -311,8 +342,8 @@ pub fn walk_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
         stats.opened += 1;
         match fs::File::open(&path).and_then(|mut f| sniff::sniff(&mut f, md.len(), &path)) {
             Ok(Some(sn)) => {
-                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                let mut pf = blank(canon, &md, md.len(), path);
+                let canon = plat::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let mut pf = blank(canon, &st, md.len(), path);
                 pf.format = sn.format.into();
                 pf.confidence = sn.confidence.into();
                 index.insert(key, files.len());
@@ -386,10 +417,10 @@ pub fn walk_sequential_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
                         .map(|m| m.len())
                         .sum();
                     if total >= cfg.min_size {
-                        if let Ok(md) = e.metadata() {
+                        if let Some(st) = e.metadata().ok().and_then(|md| plat::stat_of(&md, e.path(), true).ok()) {
                             progress.walk_candidate(total);
                             stats.candidates += 1;
-                            let mut pf = blank(e.path().to_path_buf(), &md, total, e.path().to_path_buf());
+                            let mut pf = blank(e.path().to_path_buf(), &st, total, e.path().to_path_buf());
                             pf.is_dir = true;
                             pf.format = "coreml".into();
                             pf.confidence = "medium".into();
@@ -425,7 +456,11 @@ pub fn walk_sequential_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
             }
             progress.walk_candidate(md.len());
             stats.candidates += 1;
-            let key = (md.dev(), md.ino());
+            let Ok(st) = plat::stat_of(&md, e.path(), true) else {
+                stats.errors += 1;
+                continue;
+            };
+            let key = st.identity();
             if let Some(&i) = index.get(&key) {
                 let p = e.path().to_path_buf();
                 if !files[i].paths.contains(&p) {
@@ -440,8 +475,8 @@ pub fn walk_sequential_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
             let sniffed = fs::File::open(e.path()).and_then(|mut f| sniff::sniff(&mut f, md.len(), e.path()));
             match sniffed {
                 Ok(Some(sn)) => {
-                    let canon = fs::canonicalize(e.path()).unwrap_or_else(|_| e.path().to_path_buf());
-                    let mut pf = blank(canon, &md, md.len(), e.path().to_path_buf());
+                    let canon = plat::canonicalize(e.path()).unwrap_or_else(|_| e.path().to_path_buf());
+                    let mut pf = blank(canon, &st, md.len(), e.path().to_path_buf());
                     pf.format = sn.format.into();
                     pf.confidence = sn.confidence.into();
                     index.insert(key, files.len());
@@ -488,6 +523,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_pruning_is_case_insensitive_and_system_dirs_are_exact() {
+        let pats: Vec<String> = ["node_modules", "AppData/Local/Temp", "$Recycle.Bin", r"C:\Windows", r"C:\Program Files"].map(String::from).to_vec();
+        let w = |p: &str| is_pruned_with(Path::new(p), &pats, true);
+        assert!(w(r"C:\Users\me\AppData\Local\Temp"));
+        assert!(w(r"C:\Users\me\appdata\local\temp"));
+        assert!(w(r"D:\$RECYCLE.BIN"));
+        assert!(w(r"C:\Users\me\proj\Node_Modules"));
+        assert!(w(r"c:\windows"), "the system directory itself");
+        assert!(w(r"C:\Windows\"), "a trailing separator does not matter");
+        // a user directory merely named Windows, or a path below an unrelated root, is not pruned
+        assert!(!w(r"C:\Users\me\Windows"));
+        assert!(!w(r"D:\Windows"));
+        assert!(!w(r"C:\Users\me\AppData\Local\Programs"));
+        // on Unix the same patterns stay case-sensitive
+        assert!(!is_pruned_with(Path::new("/h/appdata/local/temp"), &pats, false));
+        assert!(is_pruned_with(Path::new("/h/AppData/Local/Temp"), &pats, false));
+    }
+
+    #[test]
     fn prune_patterns() {
         let p: Vec<String> = DEFAULT_PRUNE.iter().map(|s| s.to_string()).collect();
         assert!(is_pruned(Path::new("/h/proj/node_modules"), &p));
@@ -531,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pickle_is_detected_not_loaded_and_symlink_dirs_not_followed() {
         let d = tempfile::tempdir().unwrap();
         // a pickle whose payload would be dangerous if loaded; we only look at 2 bytes
@@ -608,9 +663,12 @@ mod parallel_tests {
         w("note.txt", &vec![b'x'; 2000]);
         w("m.mlpackage/Data/a.bin", &vec![0u8; 700]);
         w("m.mlpackage/Data/b.bin", &vec![0u8; 500]);
-        std::os::unix::fs::symlink(root.join("a/b"), root.join("linkdir")).unwrap();
-        std::os::unix::fs::symlink(root.join("a/b/c/model"), root.join("linkfile")).unwrap();
-        std::os::unix::fs::symlink(root.join("nonexistent"), root.join("broken")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("a/b"), root.join("linkdir")).unwrap();
+            std::os::unix::fs::symlink(root.join("a/b/c/model"), root.join("linkfile")).unwrap();
+            std::os::unix::fs::symlink(root.join("nonexistent"), root.join("broken")).unwrap();
+        }
         fs::hard_link(root.join("a/b/other.bin"), root.join("empty/hard")).unwrap();
         for i in 0..40 {
             mk(&format!("many/d{i}"));

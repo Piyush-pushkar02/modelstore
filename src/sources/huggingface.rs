@@ -1,4 +1,5 @@
 use super::*;
+use crate::plat;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -33,6 +34,10 @@ fn scan_repo(dir: &Path, model: &str, inv: &mut Inventory) {
     let multi = snaps.len() > 1;
 
     let mut referenced: HashSet<(u64, u64)> = HashSet::new();
+    // Regular-file snapshot entries, by size. Without symlinks (Windows without Developer Mode)
+    // `huggingface_hub` stores full COPIES of the blobs in `snapshots/`: such a copy is a
+    // duplicate of its blob (a good dedup target), not a reason to call the blob an orphan.
+    let mut copies: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
     let mut missing: Vec<String> = Vec::new();
     let mut useless: Vec<PathBuf> = Vec::new();
     let mut expected: Option<u64> = None;
@@ -44,14 +49,17 @@ fn scan_repo(dir: &Path, model: &str, inv: &mut Inventory) {
                 continue;
             }
             let p = en.path();
-            let Ok(md) = std::fs::metadata(p) else {
+            let Ok(md) = plat::stat(p) else {
                 inv.warnings.push(format!("dangling snapshot entry {}", p.display()));
                 continue;
             };
-            referenced.insert((md.dev(), md.ino()));
+            referenced.insert(md.identity());
+            let rel = p.strip_prefix(snap).unwrap_or(p).to_string_lossy().into_owned();
+            let tag = if multi { format!("{rev}/{rel}") } else { rel };
+            if en.file_type().is_file() && md.size > 0 {
+                copies.entry(md.size).or_insert_with(|| tag.clone());
+            }
             if let Some(idx) = inv.lookup(p) {
-                let rel = p.strip_prefix(snap).unwrap_or(p).to_string_lossy().into_owned();
-                let tag = if multi { format!("{rev}/{rel}") } else { rel };
                 inv.add_ref(idx, Reference { app: "hf".into(), model: model.to_string(), tag, path: p.to_path_buf() });
             }
         }
@@ -87,10 +95,14 @@ fn scan_repo(dir: &Path, model: &str, inv: &mut Inventory) {
             let p = b.path();
             if b.file_name().to_string_lossy().ends_with(".incomplete") {
                 incomplete.push(p);
-            } else if let Ok(md) = std::fs::metadata(&p) {
-                if !referenced.contains(&(md.dev(), md.ino())) {
+            } else if let Ok(md) = plat::stat(&p) {
+                if !referenced.contains(&md.identity()) {
                     if let Some(idx) = inv.lookup(&p) {
-                        inv.flag(idx, "hf", "orphan");
+                        match copies.get(&md.size) {
+                            // a snapshot copy of this blob exists: name the blob after it
+                            Some(tag) => inv.add_ref(idx, Reference { app: "hf".into(), model: model.to_string(), tag: tag.clone(), path: p.clone() }),
+                            None => inv.flag(idx, "hf", "orphan"),
+                        }
                     }
                 }
             }
@@ -125,6 +137,7 @@ mod tests {
     use super::*;
     use crate::walker::{walk, WalkConfig};
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn gguf_like() -> Vec<u8> {
@@ -133,6 +146,7 @@ mod tests {
         v
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_symlinks_resolve_and_incomplete_detected() {
         let d = tempfile::tempdir().unwrap();
@@ -166,5 +180,41 @@ mod tests {
         assert_eq!(p.incomplete_files.len(), 1);
         assert_eq!(p.missing_shards, vec!["model-00002-of-00002.safetensors".to_string()]);
         assert_eq!(p.expected_bytes, Some(100));
+    }
+
+    /// Windows without Developer Mode: the snapshot holds full copies instead of symlinks.
+    #[test]
+    fn snapshot_copies_are_duplicates_of_their_blobs_not_orphans() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("hub");
+        let repo = root.join("models--org--name");
+        let snap = repo.join("snapshots/rev1");
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(repo.join("blobs")).unwrap();
+        fs::write(repo.join("blobs/hash1"), gguf_like()).unwrap();
+        fs::write(snap.join("model.gguf"), gguf_like()).unwrap(); // a full copy, not a link
+        let mut lonely = gguf_like();
+        lonely.push(1);
+        fs::write(repo.join("blobs/lonely"), lonely).unwrap(); // no copy of this one anywhere
+
+        let w = walk(&WalkConfig { roots: vec![root.clone()], min_size: 20, prune: vec![], keep_unknown: false });
+        let mut inv = Inventory::from_walk(w);
+        HuggingFace { root }.annotate(&mut inv);
+        inv.finish(false, &mut crate::hashing::HashCache::load(None));
+        let by = |n: &str| inv.files.iter().find(|f| f.canonical.ends_with(n)).unwrap();
+        let (blob, copy) = (by("blobs/hash1"), by("snapshots/rev1/model.gguf"));
+        assert!(!blob.flags.contains("orphan"), "a blob with a snapshot copy is not an orphan");
+        assert!(by("lonely").flags.contains("orphan"));
+        assert_eq!(blob.refs.len(), 1);
+        assert_eq!((blob.refs[0].model.as_str(), blob.refs[0].tag.as_str()), ("org/name", "model.gguf"));
+        assert_eq!(copy.refs.len(), 1);
+        // the two are an exact-duplicate group, so dedup can replace the copy
+        assert_eq!(inv.dup_groups.len(), 1);
+        assert_eq!(inv.dup_groups[0].files.len(), 2);
+        // and the keeper is the blob, never the copy
+        let members: Vec<&crate::inventory::PhysFile> = inv.dup_groups[0].files.iter().map(|&i| &inv.files[i]).collect();
+        let (k, why) = crate::dedup::pick_keeper(&members);
+        assert!(members[k].canonical.ends_with("blobs/hash1"), "{why}");
+        assert_eq!(why, "content-addressed store (Hugging Face blob)");
     }
 }

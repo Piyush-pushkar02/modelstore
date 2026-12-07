@@ -3,11 +3,12 @@
 use crate::formats::ModelInfo;
 use crate::hashing::{hash_many_with, FileKey, HashCache, HashStats};
 use crate::progress::Progress;
+use crate::share::{self, ShareInfo};
 use crate::sources::{Partial, Reference};
 use crate::walker::{WalkStats, Walked};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
+use crate::plat;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +31,8 @@ pub struct PhysFile {
     /// Extra statuses set by plugins (e.g. "orphan").
     pub flags: BTreeSet<String>,
     pub hash: Option<String>,
+    /// Clone / reflink facts, filled in only for files that are in a duplicate group.
+    pub share: Option<ShareInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,8 +74,8 @@ impl Inventory {
 
     /// Which core-found physical file does `p` (following symlinks) refer to?
     pub fn lookup(&self, p: &Path) -> Option<usize> {
-        let md = std::fs::metadata(p).ok()?;
-        self.index.get(&(md.dev(), md.ino())).copied()
+        let st = plat::stat(p).ok()?;
+        self.index.get(&st.identity()).copied()
     }
 
     pub fn add_ref(&mut self, idx: usize, r: Reference) {
@@ -101,8 +104,8 @@ impl Inventory {
         let mut incomplete: HashSet<(u64, u64)> = HashSet::new();
         for p in &self.partials {
             for f in &p.incomplete_files {
-                if let Ok(m) = std::fs::metadata(f) {
-                    incomplete.insert((m.dev(), m.ino()));
+                if let Ok(m) = plat::stat(f) {
+                    incomplete.insert(m.identity());
                 }
             }
         }
@@ -149,6 +152,13 @@ impl Inventory {
             .filter(|(_, v)| v.len() > 1)
             .map(|((size, hash), files)| DupGroup { hash, size, files })
             .collect();
+        // One cheap probe per file that is in a duplicate group: is it already a clone?
+        let members: Vec<usize> = self.dup_groups.iter().flat_map(|g| g.files.iter().copied()).collect();
+        for i in members {
+            if !self.files[i].is_dir {
+                self.files[i].share = Some(share::probe(&self.files[i].canonical));
+            }
+        }
     }
 }
 
@@ -172,6 +182,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_and_hardlink_collapse_to_one_physical_file() {
         let d = tempfile::tempdir().unwrap();
         let real = d.path().join("real.gguf");

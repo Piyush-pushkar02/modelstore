@@ -27,7 +27,10 @@ pub struct LsRow {
     pub size: u64,
     pub format: String,
     pub arch: Option<String>,
+    /// The model name inside the file's header (GGUF `general.name`), not where it came from.
     pub name: Option<String>,
+    /// Where it came from: `<org>/<repo>/<file>` for a pull, the original name for an import.
+    pub source_name: Option<String>,
     pub quant: Option<String>,
     pub sha256: Option<String>,
     pub refs: Vec<RefRow>,
@@ -61,6 +64,7 @@ pub fn ls(store: &Store, reg: &Registry) -> Ls {
             format: o.format.clone(),
             arch: o.header.arch.clone(),
             name: o.header.name.clone(),
+            source_name: o.display_name_without_header(),
             quant: o.header.quant.clone(),
             sha256: o.sha256.clone(),
             refs: o.refs.iter().map(|r| RefRow { app: r.app.clone(), label: r.label.clone(), path: r.path.clone(), exists: r.path.exists() }).collect(),
@@ -89,20 +93,21 @@ pub fn render_ls(l: &Ls) -> String {
     }
     let mut t = Table::new();
     t.load_preset(UTF8_FULL_CONDENSED).set_content_arrangement(ContentArrangement::Dynamic);
-    t.set_header(["Object", "Size", "Format", "Quant", "Name", "Refs"]);
+    t.set_header(["Object", "Size", "Format", "Quant", "Name", "Header name", "Refs"]);
     for r in &l.objects {
         let refs: Vec<String> = r
             .refs
             .iter()
             .map(|x| format!("{}: {}{}", x.app, short(&x.path.to_string_lossy()), if x.exists { "" } else { " (missing)" }))
             .collect();
-        let name = r.name.clone().or_else(|| r.refs.first().map(|x| x.label.clone())).unwrap_or_default();
+        let name = r.source_name.clone().or_else(|| r.name.clone()).unwrap_or_default();
         t.add_row([
             short_hash(&r.hash).to_string(),
             gib(r.size),
             r.format.clone(),
             r.quant.clone().unwrap_or_default(),
             name,
+            r.name.clone().unwrap_or_default(),
             if refs.is_empty() { "(none)".into() } else { refs.join("\n") },
         ]);
     }

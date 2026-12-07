@@ -33,6 +33,23 @@ pub struct Object {
     pub sha256: Option<String>,
     #[serde(default)]
     pub refs: Vec<ObjRef>,
+    /// Where the object came from: `<org>/<repo>/<file>` for a pull, the original file or
+    /// model name for an import. Absent in registries written by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+}
+
+impl Object {
+    /// Where the object came from: the source name, else the first ref's label (which is the
+    /// same text for objects pulled before `source_name` existed).
+    pub fn display_name_without_header(&self) -> Option<String> {
+        self.source_name.clone().or_else(|| self.refs.first().map(|r| r.label.clone()))
+    }
+
+    /// The name to show: where it came from, else the GGUF header name.
+    pub fn display_name(&self) -> Option<String> {
+        self.display_name_without_header().or_else(|| self.header.name.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -77,12 +94,12 @@ impl Registry {
         if stop_before_rename {
             return Ok(());
         }
-        fs::rename(&tmp, path)?;
+        crate::plat::replace_file(&tmp, path)?;
         crate::ops::fsync_dir(dir)?;
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn save_crashing_before_rename(&self, path: &Path) {
         self.save_impl(path, true).unwrap();
     }
@@ -110,7 +127,7 @@ impl Registry {
             .objects
             .iter()
             .filter(|(_, o)| {
-                let names = o.header.name.iter().cloned().chain(o.refs.iter().flat_map(|r| {
+                let names = o.header.name.iter().cloned().chain(o.source_name.iter().cloned()).chain(o.refs.iter().flat_map(|r| {
                     [r.label.clone(), r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()]
                 }));
                 names.map(|n| n.to_ascii_lowercase()).any(|n| n == q || n.contains(&q))
@@ -121,7 +138,7 @@ impl Registry {
             0 => bail!("no stored object matches '{query}' (see `modelstore store ls`)"),
             1 => Ok(hits[0].0.clone()),
             _ => {
-                let list: Vec<String> = hits.iter().map(|(h, o)| format!("  {}  {}", &h[..12], o.header.name.clone().or_else(|| o.refs.first().map(|r| r.label.clone())).unwrap_or_default())).collect();
+                let list: Vec<String> = hits.iter().map(|(h, o)| format!("  {}  {}", &h[..12], o.display_name().unwrap_or_default())).collect();
                 bail!("'{query}' matches {} objects, pick one by hash prefix:\n{}", hits.len(), list.join("\n"))
             }
         }

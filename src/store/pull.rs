@@ -4,7 +4,7 @@
 use super::registry::{ObjRef, Object, Registry};
 use super::{describe, nearest_existing, now_iso, sha256_file, Store};
 use crate::hashing::hash_file;
-use crate::ops::{fsync_dir, set_mode, Ops};
+use crate::ops::{fsync_dir, protect, Ops};
 use crate::report::gib;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -311,6 +311,9 @@ pub fn execute(p: &PullPlan, client: &dyn HfClient, store: &Store, reg: &mut Reg
         // already in the store (verified earlier by the same checksum)?
         if let Some(h) = f.sha256.as_ref().and_then(|s| reg.objects.iter().find(|(_, o)| o.sha256.as_ref() == Some(s)).map(|(h, _)| h.clone())) {
             let obj = store.object_path(&h);
+            if let Some(o) = reg.objects.get_mut(&h) {
+                o.source_name.get_or_insert_with(|| label.clone());
+            }
             reg.add_ref(&h, ObjRef { path: obj, app: "modelstore".into(), label: label.clone(), linked_at: now_iso() });
             store.save(reg)?;
             writeln!(out, "{}: already in the store ({}), nothing to download", f.name, &h[..12])?;
@@ -360,15 +363,16 @@ pub fn execute(p: &PullPlan, client: &dyn HfClient, store: &Store, reg: &mut Reg
         if obj.exists() {
             fs::remove_file(&part)?; // identical bytes already stored
         } else {
-            set_mode(&part, 0o444)?;
+            protect(&part, 0o444)?;
             fs::rename(&part, &obj)?;
             if let Some(dir) = obj.parent() {
                 let _ = fsync_dir(dir);
             }
         }
         let (format, header) = describe(&obj, Path::new(&f.name));
-        let o = reg.objects.entry(hash.clone()).or_insert(Object { size: len, format, header, sha256: None, refs: vec![] });
+        let o = reg.objects.entry(hash.clone()).or_insert(Object { size: len, format, header, sha256: None, refs: vec![], source_name: None });
         o.sha256.get_or_insert(actual);
+        o.source_name.get_or_insert_with(|| label.clone());
         reg.add_ref(&hash, ObjRef { path: obj, app: "modelstore".into(), label, linked_at: now_iso() });
         store.save(reg)?;
         writeln!(out, "  {}: stored as {}", f.name, &hash[..12])?;

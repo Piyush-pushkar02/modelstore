@@ -17,16 +17,13 @@ pub struct RealOllama {
 
 impl RealOllama {
     pub fn from_env() -> RealOllama {
-        let models = std::env::var_os("OLLAMA_MODELS")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::sources::home().join(".ollama/models"));
-        RealOllama { models }
+        RealOllama { models: crate::sources::app_roots().ollama }
     }
 }
 
 impl OllamaCli for RealOllama {
     fn create(&self, name: &str, modelfile: &Path) -> Result<(), String> {
+        // `ollama` resolves to `ollama.exe` on Windows (PATH and PATHEXT)
         let st = Command::new("ollama").arg("create").arg(name).arg("-f").arg(modelfile).status().map_err(|e| format!("could not run `ollama`: {e}"))?;
         if st.success() {
             Ok(())

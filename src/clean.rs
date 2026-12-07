@@ -7,7 +7,7 @@ use crate::sources::Partial;
 use comfy_table::{presets::UTF8_FULL_CONDENSED, ContentArrangement, Table};
 use serde::Serialize;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use crate::plat;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -45,9 +45,9 @@ fn allocated(p: &Path) -> u64 {
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
-        .filter_map(|e| e.path().symlink_metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.blocks() * 512)
+        .filter_map(|e| e.path().symlink_metadata().ok().map(|m| (e.into_path(), m)))
+        .filter(|(_, m)| m.is_file())
+        .map(|(p, m)| plat::allocated(&m, &p))
         .sum()
 }
 
@@ -58,15 +58,15 @@ pub fn plan(partials: &[Partial], now_ns: i64, min_age_secs: u64) -> CleanPlan {
     let too_new = |mtime_ns: i64| now_ns.saturating_sub(mtime_ns) < (min_age_secs as i64).saturating_mul(1_000_000_000);
     for p in partials {
         for f in &p.incomplete_files {
-            let status = match fs::symlink_metadata(f) {
+            let status = match plat::lstat(f) {
                 Err(_) => Status::Skipped("already gone".into()),
-                Ok(m) if !m.is_file() => Status::Skipped("not a regular file (not touching it)".into()),
-                Ok(m) if too_new(m.mtime() * 1_000_000_000 + m.mtime_nsec()) => {
+                Ok(m) if !m.is_file => Status::Skipped("not a regular file (not touching it)".into()),
+                Ok(m) if too_new(m.mtime_ns) => {
                     Status::Skipped(format!("modified within the last {min_age_secs}s; a download may still be running"))
                 }
                 Ok(_) => Status::Planned,
             };
-            let (a, ap) = fs::symlink_metadata(f).map(|m| (m.blocks() * 512, m.len())).unwrap_or((0, 0));
+            let (a, ap) = fs::symlink_metadata(f).map(|m| (plat::allocated(&m, f), m.len())).unwrap_or((0, 0));
             items.push(CleanItem {
                 app: p.app.clone(),
                 model: p.model.clone(),

@@ -1,6 +1,9 @@
 //! Turn an Inventory into rows, statuses and totals; render as a table or JSON.
 use crate::hashing::HashStats;
-use crate::inventory::Inventory;
+use crate::dedup::{pick_keeper, reclaim_of, Plan, Status};
+use crate::ops::Ops;
+use crate::plat;
+use crate::inventory::{Inventory, PhysFile};
 use crate::walker::WalkStats;
 use comfy_table::{presets::UTF8_FULL_CONDENSED, ContentArrangement, Table};
 use serde::Serialize;
@@ -30,7 +33,37 @@ pub struct DupGroupOut {
     pub hash: String,
     pub size_bytes: u64,
     pub reclaimable_bytes: u64,
+    /// `reclaimable_bytes` is measured (false: an upper bound, the filesystem cannot report
+    /// which blocks are shared).
+    pub reclaimable_exact: bool,
+    /// Members that already share storage with the keeper (clones) and free nothing.
+    pub already_shared: usize,
     pub paths: Vec<String>,
+    /// What `dedup` would do with each member (filled in by `attach_plan`): the keeper, the
+    /// method (`clone` / `hardlink`) for each replacement, or why a member is skipped.
+    pub planned: Vec<PlannedMember>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlannedMember {
+    pub path: String,
+    /// `keep`, `replace` or `skip`.
+    pub role: String,
+    pub method: Option<String>,
+    pub note: Option<String>,
+}
+
+/// What one volume holding model files can do (probed, see `ops::RealOps::capability`).
+#[derive(Debug, Serialize)]
+pub struct VolumeOut {
+    pub mount: String,
+    /// Filesystem name for display only.
+    pub fs: String,
+    pub clone: bool,
+    pub hardlink: bool,
+    /// `no clones, hard links available`
+    pub summary: String,
+    pub files: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,6 +81,8 @@ pub struct Totals {
     pub already_shared_bytes: u64,
     pub shared_files: usize,
     pub exact_duplicate_reclaimable_bytes: u64,
+    /// The reclaimable figure is measured, not an upper bound.
+    pub exact_duplicate_reclaimable_exact: bool,
     pub partial_download_waste_bytes: u64,
     pub orphan_bytes: u64,
 }
@@ -91,6 +126,7 @@ pub struct Report {
     pub walk: WalkStats,
     pub unknown_large_files: Vec<UnknownLarge>,
     pub warnings: Vec<String>,
+    pub volumes: Vec<VolumeOut>,
 }
 
 pub fn short(p: &str) -> String {
@@ -304,15 +340,29 @@ pub fn build(inv: &Inventory) -> Report {
     }
 
     let mut dups = Vec::new();
-    let mut reclaim = 0;
+    let (mut reclaim, mut reclaim_exact) = (0, true);
     for g in &inv.dup_groups {
-        let r = g.size * (g.files.len() as u64 - 1);
+        // Same keeper the dedup plan would use; only members that are not already clones of
+        // it, and only their private bytes, are reclaimable.
+        let members: Vec<&PhysFile> = g.files.iter().map(|&i| &inv.files[i]).collect();
+        let (ki, _) = pick_keeper(&members);
+        let (mut r, mut exact, mut shared) = (0u64, true, 0usize);
+        for (_, f) in members.iter().enumerate().filter(|(i, _)| *i != ki) {
+            let rc = reclaim_of(members[ki], f);
+            r += rc.bytes;
+            exact &= rc.exact;
+            shared += rc.shared as usize;
+        }
         reclaim += r;
+        reclaim_exact &= exact;
         dups.push(DupGroupOut {
             hash: g.hash.clone(),
             size_bytes: g.size,
             reclaimable_bytes: r,
+            reclaimable_exact: exact,
+            already_shared: shared,
             paths: g.files.iter().map(|&i| inv.files[i].canonical.display().to_string()).collect(),
+            planned: vec![],
         });
     }
 
@@ -330,6 +380,7 @@ pub fn build(inv: &Inventory) -> Report {
             already_shared_bytes: shared_bytes,
             shared_files,
             exact_duplicate_reclaimable_bytes: reclaim,
+            exact_duplicate_reclaimable_exact: reclaim_exact,
             partial_download_waste_bytes: partial_waste,
             orphan_bytes,
         },
@@ -337,6 +388,46 @@ pub fn build(inv: &Inventory) -> Report {
         walk: inv.walk.clone(),
         unknown_large_files: inv.unknown_large.iter().map(|(p, b)| UnknownLarge { path: p.display().to_string(), bytes: *b }).collect(),
         warnings: inv.warnings.clone(),
+        volumes: vec![],
+    }
+}
+
+/// Capability of every volume that holds a model file: one probe per volume, in a writable
+/// directory of the volume when there is one (the probe creates and removes a tiny temp file).
+pub fn volumes(inv: &Inventory, ops: &dyn Ops) -> Vec<VolumeOut> {
+    use std::collections::BTreeMap;
+    let mut by_dev: BTreeMap<u64, Vec<&PhysFile>> = BTreeMap::new();
+    for f in inv.files.iter().filter(|f| !f.is_dir) {
+        by_dev.entry(ops.device_id(&f.canonical, f.dev)).or_default().push(f);
+    }
+    let mut out: Vec<VolumeOut> = by_dev
+        .values()
+        .map(|files| {
+            let dirs: Vec<&std::path::Path> = files.iter().map(|f| plat::dir_of(&f.canonical)).collect();
+            let dir = dirs.iter().find(|d| plat::writable(d)).or(dirs.first()).copied().unwrap_or(std::path::Path::new("."));
+            let cap = ops.capability(dir);
+            let info = plat::fs_info(dir);
+            let fs = if cap.fs.is_empty() { info.name } else { cap.fs.clone() };
+            VolumeOut { mount: info.mount.display().to_string(), fs, clone: cap.clone, hardlink: cap.hardlink, summary: cap.describe(), files: files.len() }
+        })
+        .collect();
+    out.sort_by(|a, b| a.mount.cmp(&b.mount));
+    out
+}
+
+/// Add, per duplicate group, what `dedup` (default policy) would do with each member.
+pub fn attach_plan(rep: &mut Report, plan: &Plan) {
+    for g in &mut rep.exact_duplicates {
+        let Some(pg) = plan.groups.iter().find(|p| p.hash == g.hash) else { continue };
+        let mut v = vec![PlannedMember { path: pg.keeper.path.display().to_string(), role: "keep".into(), method: None, note: Some(pg.keeper_reason.clone()) }];
+        for t in &pg.targets {
+            let (role, note) = match &t.status {
+                Status::Planned | Status::Replaced => ("replace", None),
+                Status::Skipped(r) | Status::Failed(r) => ("skip", Some(r.clone())),
+            };
+            v.push(PlannedMember { path: t.file.path.display().to_string(), role: role.into(), method: t.method.map(|m| m.name().to_string()), note });
+        }
+        g.planned = v;
     }
 }
 
@@ -369,10 +460,37 @@ pub fn render_human(r: &Report) -> String {
     if !r.exact_duplicates.is_empty() {
         let _ = writeln!(s, "\nExact duplicates:");
         for g in &r.exact_duplicates {
-            let _ = writeln!(s, "  {} x{} each {} (reclaimable {}), blake3 {}", g.paths.len(), g.paths.len(), gib(g.size_bytes), gib(g.reclaimable_bytes), &g.hash[..16]);
-            for p in &g.paths {
-                let _ = writeln!(s, "    {p}");
+            let shared = if g.already_shared > 0 { format!(", {} already share storage (clones)", g.already_shared) } else { String::new() };
+            let _ = writeln!(
+                s,
+                "  {} copies of {} each (reclaimable {}{}{}), blake3 {}",
+                g.paths.len(),
+                gib(g.size_bytes),
+                if g.reclaimable_exact { "" } else { "up to " },
+                gib(g.reclaimable_bytes),
+                shared,
+                &g.hash[..16]
+            );
+            if g.planned.is_empty() {
+                for p in &g.paths {
+                    let _ = writeln!(s, "    {p}");
+                }
             }
+            for m in &g.planned {
+                let what = match (m.role.as_str(), &m.method) {
+                    ("replace", Some(x)) => format!("replace ({x})"),
+                    ("skip", _) => "skip".to_string(),
+                    (r, _) => r.to_string(),
+                };
+                let note = m.note.as_deref().map(|n| format!("  [{n}]")).unwrap_or_default();
+                let _ = writeln!(s, "    {what:<18}{}{note}", short(&m.path));
+            }
+        }
+    }
+    if !r.volumes.is_empty() {
+        let _ = writeln!(s, "\nVolumes (what dedup can use on each, found by trying):");
+        for v in &r.volumes {
+            let _ = writeln!(s, "  {} ({}): {}", short(&v.mount), v.fs, v.summary);
         }
     }
     if !r.same_model_different_bytes.is_empty() {
@@ -409,7 +527,12 @@ pub fn render_human(r: &Report) -> String {
     let _ = writeln!(s, "\nTotals ({} physical weight files):", t.physical_files);
     let _ = writeln!(s, "  total on disk                 {}", gib(t.total_bytes));
     let _ = writeln!(s, "  already shared (saved)        {}  ({} shared file(s))", gib(t.already_shared_bytes), t.shared_files);
-    let _ = writeln!(s, "  exact-duplicate reclaimable   {}", gib(t.exact_duplicate_reclaimable_bytes));
+    let _ = writeln!(
+        s,
+        "  exact-duplicate reclaimable   {}{}",
+        if t.exact_duplicate_reclaimable_exact { "" } else { "up to " },
+        gib(t.exact_duplicate_reclaimable_bytes)
+    );
     let _ = writeln!(s, "  partial-download waste        {}", gib(t.partial_download_waste_bytes));
     let _ = writeln!(s, "  orphans                       {}", gib(t.orphan_bytes));
     if !r.unknown_large_files.is_empty() {
@@ -446,6 +569,71 @@ mod tests {
         assert_eq!(normalize("qwen3 14b-16k"), "qwen3 14b");
         assert_eq!(normalize("llama3.2 latest"), "llama3.2");
         assert_eq!(normalize("Qwen2.5-7B-Instruct-4bit"), "qwen2.5 7b");
+    }
+
+    struct Caps(bool, bool);
+    impl crate::ops::Ops for Caps {
+        fn clone_supported(&self, _: &std::path::Path) -> bool {
+            self.0
+        }
+        fn hardlink_supported(&self, _: &std::path::Path) -> bool {
+            self.1
+        }
+        fn clone_file(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn hard_link(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn free_space(&self, _: &std::path::Path) -> std::io::Result<u64> {
+            Ok(0)
+        }
+        fn trash(&self, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scan_prints_each_volumes_capability_and_the_method_per_file() {
+        use crate::dedup::build_plan;
+        use crate::hashing::HashCache;
+        use crate::journal::Env;
+        use crate::method::Policy;
+        use crate::walker::{walk, WalkConfig};
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        for n in ["a", "b"] {
+            std::fs::create_dir_all(root.join(n)).unwrap();
+            let mut v = b"GGUF\x03\0\0\0".to_vec();
+            v.extend([7u8; 64]);
+            std::fs::write(root.join(n).join("m.gguf"), v).unwrap();
+        }
+        let w = walk(&WalkConfig { roots: vec![root.clone()], min_size: 0, prune: vec![], keep_unknown: false });
+        let mut inv = crate::inventory::Inventory::from_walk(w);
+        inv.finish(true, &mut HashCache::load(None));
+        let env = Env { journal_dir: root.join("state/journal"), lock_path: root.join("state/lock") };
+        for (ops, want, method) in [
+            (Caps(false, true), "no clones, hard links available", None),
+            (Caps(true, true), "clones and hard links available", Some("clone")),
+            (Caps(false, false), "neither clones nor hard links", None),
+        ] {
+            let mut rep = build(&inv);
+            rep.volumes = volumes(&inv, &ops);
+            assert_eq!(rep.volumes.len(), 1);
+            assert_eq!((rep.volumes[0].files, rep.volumes[0].summary.as_str()), (2, want));
+            attach_plan(&mut rep, &build_plan(&inv, &env, &ops, &Policy::auto(), 0));
+            let planned = &rep.exact_duplicates[0].planned;
+            assert_eq!(planned.len(), 2);
+            assert_eq!(planned[0].role, "keep");
+            assert_eq!(planned[1].method.as_deref(), method, "{planned:?}");
+            let text = render_human(&rep);
+            assert!(text.contains("Volumes") && text.contains(want), "{text}");
+            match method {
+                Some(m) => assert!(text.contains(&format!("replace ({m})")), "{text}"),
+                None => assert!(text.contains("skip"), "{text}"),
+            }
+            assert!(serde_json::to_string(&rep).unwrap().contains("\"volumes\""));
+        }
     }
 
     #[test]

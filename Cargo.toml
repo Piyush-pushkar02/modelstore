@@ -12,7 +12,6 @@ blake3 = { version = "1", features = ["rayon", "mmap"] }
 clap = { version = "4", features = ["derive"] }
 comfy-table = { version = "7", default-features = false }
 dirs = "5"
-libc = "0.2.191"
 rayon = "1"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +23,12 @@ fastcdc = "3"
 jwalk = "0.8"
 memmap2 = "0.9"
 indicatif = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tempfile = "3"

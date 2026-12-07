@@ -7,7 +7,8 @@ use crate::dedup::{apply_one, fref, plan_target, restat, ApplyOptions, FileRef, 
 use crate::hashing::hash_file;
 use crate::inventory::{Inventory, PhysFile};
 use crate::journal::{self, base_record, tmp_name, Env, Journal, Kind};
-use crate::ops::{set_mode, Ops};
+use crate::method::Policy;
+use crate::ops::{protect, Ops};
 use crate::report::{gib, short};
 use crate::txn::{swap, CrashPoint, Swap};
 use anyhow::Result;
@@ -100,7 +101,12 @@ fn label_of(f: &PhysFile) -> (String, String) {
 pub fn plan(inv: &Inventory, store: &Store, reg: &Registry, ops: &dyn Ops) -> ImportPlan {
     let store_dev = store.device(ops);
     let objects_probe = super::nearest_existing(&store.objects_dir());
-    let clones_ok = ops.clone_supported(&objects_probe);
+    let cap = ops.capability(&objects_probe);
+    let clones_ok = cap.clone;
+    let no_clone_reason = format!(
+        "this volume cannot clone{}; store import needs clones; use `dedup` instead",
+        if cap.fs.is_empty() { String::new() } else { format!(" ({})", cap.fs) }
+    );
     let mut seen: HashSet<String> = HashSet::new();
     let mut items = Vec::new();
     for f in inv.files.iter().filter(|f| !f.is_dir) {
@@ -125,10 +131,10 @@ pub fn plan(inv: &Inventory, store: &Store, reg: &Registry, ops: &dyn Ops) -> Im
                 ));
             }
             if !clones_ok {
-                return Err("the store's filesystem does not support clones".into());
+                return Err(no_clone_reason.clone());
             }
             let dummy = FileRef { path: obj.clone(), dev: store_dev, ino: 0, size: f.size, mtime_ns: 0 };
-            plan_target(&file, &dummy, store_dev, &Linked::empty(), ops, false).map(|_: Method| ())
+            plan_target(&file, &dummy, store_dev, &Linked::empty(), ops, &Policy::clone_only()).map(|_: Method| ())
         };
         let status = match decide() {
             Ok(()) => Status::Planned,
@@ -176,7 +182,7 @@ fn create_object(run: &str, j: &mut Journal, store: &Store, ops: &dyn Ops, it: &
         let _ = fs::remove_file(&tmp);
         Err(Status::Failed(s))
     };
-    if let Err(e) = set_mode(&tmp, 0o444) {
+    if let Err(e) = protect(&tmp, 0o444) {
         return fail(format!("chmod 0444 failed: {e}"));
     }
     match hash_file(&tmp) {
@@ -255,13 +261,16 @@ pub fn apply(plan: &mut ImportPlan, store: &Store, reg: &mut Registry, env: &Env
             objects.insert(it.hash.clone(), k);
         }
         if !reg.objects.contains_key(&it.hash) {
-            reg.objects.insert(it.hash.clone(), Object { size: it.size, format: it.format.clone(), header: it.header.clone(), sha256: None, refs: vec![] });
+            reg.objects.insert(it.hash.clone(), Object { size: it.size, format: it.format.clone(), header: it.header.clone(), sha256: None, refs: vec![], source_name: Some(it.label.clone()) });
+            store.save(reg)?;
+        } else if let Some(o) = reg.objects.get_mut(&it.hash).filter(|o| o.source_name.is_none()) {
+            o.source_name = Some(it.label.clone());
             store.save(reg)?;
         }
         let keeper = objects[&it.hash].clone();
         // the swap itself is the Phase 2 transaction (journaled, atomic, guarded)
         let o = ApplyOptions { trust_cache: true, crash: opts.crash };
-        let mut keeper_ok = None;
+        let mut keeper_ok = crate::dedup::KeeperMemo::default();
         match apply_one(&run, &mut j, ops, &o, false, &it.hash, &keeper, &mut keeper_ok, &it.file, Method::Clone) {
             Ok((st, _)) => it.status = st,
             Err(c) => return Err(anyhow::anyhow!(c)),
@@ -296,6 +305,18 @@ pub fn render_human(p: &ImportPlan) -> String {
         t.add_row([a.to_string(), short(&i.path.to_string_lossy()), i.app.clone(), gib(i.size), short_hash(&i.hash).to_string(), n]);
     }
     let _ = writeln!(o, "{t}");
+    // The reason for every file that was not imported, as plain lines (a narrow or non-tty
+    // terminal can squeeze the table's Notes column away).
+    let mut any = false;
+    for i in &p.items {
+        if let Status::Skipped(r) | Status::Failed(r) = &i.status {
+            if !any {
+                let _ = writeln!(o, "\nNot imported:");
+                any = true;
+            }
+            let _ = writeln!(o, "  {}: {r}", short(&i.path.to_string_lossy()));
+        }
+    }
     let s = p.summary();
     let _ = writeln!(
         o,

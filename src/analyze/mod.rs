@@ -14,7 +14,7 @@ use chunks::{Chunk, ChunkParams};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
+use crate::plat;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tensors::TensorRec;
@@ -101,6 +101,7 @@ fn analyze_file(f: &AFile, cfg: &AnalyzeCfg) -> FileData {
             return d;
         }
     };
+    #[cfg(unix)]
     let _ = map.advise(memmap2::Advice::Sequential);
     let data: &[u8] = &map;
     if data.len() as u64 != f.size {
@@ -440,14 +441,15 @@ pub fn files_from_paths(paths: &[PathBuf], cache: &mut HashCache) -> Result<Vec<
     let mut jobs = Vec::new();
     let mut meta = Vec::new();
     for p in paths {
-        let canon = std::fs::canonicalize(p).with_context(|| format!("cannot open {}", p.display()))?;
+        let canon = plat::canonicalize(p).with_context(|| format!("cannot open {}", p.display()))?;
         let md = std::fs::metadata(&canon)?;
         if !md.is_file() {
             bail!("{} is not a regular file", p.display());
         }
         let mut f = std::fs::File::open(&canon)?;
         let format = crate::sniff::sniff(&mut f, md.len(), &canon)?.map(|s| s.format.to_string()).unwrap_or_else(|| "unknown".into());
-        jobs.push((canon.clone(), FileKey { dev: md.dev(), ino: md.ino(), size: md.len(), mtime_ns: md.mtime() * 1_000_000_000 + md.mtime_nsec() }));
+        let st = plat::stat_of(&md, &canon, true)?;
+        jobs.push((canon.clone(), FileKey { dev: st.dev, ino: st.ino, size: md.len(), mtime_ns: st.mtime_ns }));
         meta.push((canon, md.len(), format));
     }
     let (hashes, _, warns) = hash_many(&jobs, cache);

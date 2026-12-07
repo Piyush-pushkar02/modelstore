@@ -17,26 +17,33 @@ use crate::undo;
 use crate::walker::{walk, WalkConfig};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use crate::method::Policy;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Mock {
     clone_ok: bool,
+    hardlink_ok: bool,
     fake_dev: Vec<(PathBuf, u64)>,
     free: Option<u64>,
     trashed: RefCell<Vec<PathBuf>>,
+    /// Make the fake Trash actually take the file away (as the real one does).
+    remove_trashed: bool,
 }
 
 impl Mock {
     fn real() -> Mock {
-        Mock { clone_ok: RealOps.clone_supported(&std::env::temp_dir()), fake_dev: vec![], free: None, trashed: RefCell::new(vec![]) }
+        Mock { clone_ok: RealOps.clone_supported(&std::env::temp_dir()), hardlink_ok: true, fake_dev: vec![], free: None, trashed: RefCell::new(vec![]), remove_trashed: false }
     }
 }
 
 impl Ops for Mock {
     fn clone_supported(&self, _dir: &Path) -> bool {
         self.clone_ok
+    }
+    fn hardlink_supported(&self, _dir: &Path) -> bool {
+        self.hardlink_ok
     }
     fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
         if self.clone_ok {
@@ -59,6 +66,9 @@ impl Ops for Mock {
     }
     fn trash(&self, path: &Path) -> Result<(), String> {
         self.trashed.borrow_mut().push(path.to_path_buf());
+        if self.remove_trashed {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 }
@@ -161,6 +171,26 @@ fn import_two_identical_files_collapses_onto_one_object() {
     undo::apply(&mut up, &f.env, &ops, None).unwrap();
     assert_eq!(fs::read(&a).unwrap(), model_bytes(1));
     assert!(up.items.iter().all(|i| i.status == Status::Replaced));
+}
+
+#[test]
+fn import_says_why_it_refuses_on_a_volume_without_clones() {
+    let f = fx();
+    let a = f.put("appA/model.gguf", 1);
+    let ops = Mock { clone_ok: false, ..Mock::real() };
+    let mut reg = f.store.load().unwrap();
+    let mut plan = import::plan(&f.scan(), &f.store, &reg, &ops);
+    import::apply(&mut plan, &f.store, &mut reg, &f.env, &ops, &ImportOptions { trust_cache: false, crash: None }).unwrap();
+    assert!(matches!(&plan.items[0].status, Status::Skipped(r) if r.contains("this volume cannot clone")), "{:?}", plan.items[0].status);
+    let text = import::render_human(&plan);
+    assert!(text.contains("Not imported:"), "{text}");
+    assert!(
+        text.contains(&format!("{}: this volume cannot clone", crate::report::short(&a.to_string_lossy()))),
+        "the per-file reason is a plain line: {text}"
+    );
+    assert!(text.contains("store import needs clones; use `dedup` instead"), "{text}");
+    assert!(text.contains("Summary: imported 0 file(s) into 0 new object(s); skipped 1"), "{text}");
+    assert_eq!(fs::read(&a).unwrap(), model_bytes(1), "nothing was changed");
 }
 
 #[test]
@@ -336,10 +366,10 @@ fn registry_write_is_atomic_a_crash_keeps_the_old_registry() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("registry.json");
     let mut old = Registry::default();
-    old.objects.insert("aa".repeat(32), Object { size: 5, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![] });
+    old.objects.insert("aa".repeat(32), Object { size: 5, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![], source_name: None });
     old.save(&p).unwrap();
     let mut newer = old.clone();
-    newer.objects.insert("bb".repeat(32), Object { size: 6, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![] });
+    newer.objects.insert("bb".repeat(32), Object { size: 6, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![], source_name: None });
     newer.save_crashing_before_rename(&p);
     assert!(p.with_extension("json.tmp").exists(), "the crash left a temp file");
     assert_eq!(Registry::load(&p).unwrap(), old, "the next load uses the old registry");
@@ -362,8 +392,8 @@ fn resolve_by_prefix_or_name() {
     let h1 = format!("ab12{}", "0".repeat(60));
     let h2 = format!("ab34{}", "0".repeat(60));
     let r = |l: &str, p: &str| ObjRef { path: PathBuf::from(p), app: "x".into(), label: l.into(), linked_at: String::new() };
-    reg.objects.insert(h1.clone(), Object { size: 1, format: "gguf".into(), header: registry::Header { name: Some("Qwen3 8B".into()), ..Default::default() }, sha256: None, refs: vec![r("q", "/a/qwen.gguf")] });
-    reg.objects.insert(h2.clone(), Object { size: 1, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![r("llama:8b", "/a/llama.gguf")] });
+    reg.objects.insert(h1.clone(), Object { size: 1, format: "gguf".into(), header: registry::Header { name: Some("Qwen3 8B".into()), ..Default::default() }, sha256: None, refs: vec![r("q", "/a/qwen.gguf")], source_name: None });
+    reg.objects.insert(h2.clone(), Object { size: 1, format: "gguf".into(), header: Default::default(), sha256: None, refs: vec![r("llama:8b", "/a/llama.gguf")], source_name: None });
     assert_eq!(reg.resolve("ab12").unwrap(), h1);
     assert!(reg.resolve("ab").unwrap_err().to_string().contains("no stored object") || reg.resolve("ab").is_err());
     assert_eq!(reg.resolve("qwen3").unwrap(), h1);
@@ -419,11 +449,11 @@ fn link_to_lmstudio_clones_records_a_ref_and_undo_trashes_only_the_link() {
     let ol = no_ollama(&f);
     let mut reg = f.store.load().unwrap();
     let opts = LinkOpts { publisher: Some("acme".into()), repo: Some("tiny-GGUF".into()), name: Some("tiny-q4".into()) };
-    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &opts, &lm).unwrap();
+    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &opts, &Policy::auto(), &lm).unwrap();
     let dest = lm.join("acme/tiny-GGUF/tiny-q4.gguf");
     assert_eq!(plan.dest.as_deref(), Some(dest.as_path()));
     assert!(!lm.exists(), "dry run creates nothing");
-    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol };
+    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol, policy: Policy::auto() };
     let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
     assert_eq!(plan.status, Status::Replaced);
     assert_eq!(fs::read(&dest).unwrap(), model_bytes(1));
@@ -435,13 +465,13 @@ fn link_to_lmstudio_clones_records_a_ref_and_undo_trashes_only_the_link() {
     let lr = recs.iter().find(|(r, _)| *r == run).unwrap();
     assert!(journal::latest(&lr.1).iter().any(|r| r.kind == Kind::Link && r.state == State::Committed && r.target == dest));
     // linking again never overwrites
-    let again = link::plan(&reg2, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &opts, &lm).unwrap();
+    let again = link::plan(&reg2, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &opts, &Policy::auto(), &lm).unwrap();
     assert!(matches!(&again.status, Status::Skipped(r) if r.contains("already linked")), "{:?}", again.status);
     // a user-made file at the destination is never touched either
     let mine = lm.join("acme/tiny-GGUF/mine.gguf");
     fs::write(&mine, b"mine").unwrap();
     let o2 = LinkOpts { name: Some("mine".into()), ..opts.clone() };
-    let clash = link::plan(&reg2, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &o2, &lm).unwrap();
+    let clash = link::plan(&reg2, &f.store, &ops, &ol, &h[..8], &Target::LmStudio, &o2, &Policy::auto(), &lm).unwrap();
     assert!(matches!(&clash.status, Status::Skipped(r) if r.contains("never overwritten")));
     // undo: only the created link goes to the (mock) Trash; the app file, the object and my file stay
     let mut up = undo::plan(&f.env, &ops, &undo::Select::Run(&run)).unwrap();
@@ -465,8 +495,8 @@ fn undo_of_a_modified_link_leaves_it_alone() {
     let ol = no_ollama(&f);
     let mut reg = f.store.load().unwrap();
     let dir = f.base.join("llamacpp");
-    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Path(dir.clone()), &LinkOpts::default(), &Path::new("/unused")).unwrap();
-    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol };
+    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Path(dir.clone()), &LinkOpts::default(), &Policy::auto(), &Path::new("/unused")).unwrap();
+    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol, policy: Policy::auto() };
     let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
     let dest = plan.dest.clone().unwrap();
     assert_eq!(dest.parent().unwrap(), dir);
@@ -488,11 +518,11 @@ fn link_to_ollama_uses_the_cli_then_dedups_the_blob() {
     let ol = no_ollama(&f);
     let mut reg = f.store.load().unwrap();
     let opts = LinkOpts { name: Some("tiny:q4".into()), ..Default::default() };
-    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Ollama, &opts, Path::new("/unused")).unwrap();
+    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Ollama, &opts, &Policy::auto(), Path::new("/unused")).unwrap();
     assert!(ol.calls.borrow().is_empty(), "dry run never calls ollama");
     let obj = f.store.object_path(&h);
     assert_eq!(plan.ollama.as_ref().unwrap().modelfile, format!("FROM {}\n", obj.display()));
-    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol };
+    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol, policy: Policy::auto() };
     let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
     assert_eq!(plan.status, Status::Replaced, "{:?}", plan.status);
     let calls = ol.calls.borrow();
@@ -805,4 +835,308 @@ fn spec_parsing_globs_and_token_env() {
 #[test]
 fn client_trait_is_object_safe() {
     fn _takes(_: &dyn HfClient) {}
+}
+
+
+// ---- source names, store labelling ---------------------------------------------------------
+
+#[test]
+fn pulled_objects_show_where_they_came_from_and_keep_the_header_name_separately() {
+    let bytes = payload(100_000);
+    let srv = serve(cfg(vec![("model.gguf", bytes.clone())]));
+    let f = fx();
+    pull_all(&srv, &f, &RealOps, None, None, &[]).0.unwrap();
+    let h = blake3::hash(&bytes).to_hex().to_string();
+    let mut reg = f.store.load().unwrap();
+    assert_eq!(reg.objects[&h].source_name.as_deref(), Some("org/repo/model.gguf"));
+    // a GGUF carries its own internal name; it must not replace the source name
+    reg.objects.get_mut(&h).unwrap().header.name = Some("Smollm2 135M 8k Lc100K Mix1 Ep2".into());
+    let l = ls(&f.store, &reg);
+    assert_eq!(l.objects[0].source_name.as_deref(), Some("org/repo/model.gguf"));
+    assert_eq!(l.objects[0].name.as_deref(), Some("Smollm2 135M 8k Lc100K Mix1 Ep2"));
+    let json = serde_json::to_value(&l).unwrap();
+    assert_eq!(json["objects"][0]["source_name"], "org/repo/model.gguf");
+    assert_eq!(json["objects"][0]["name"], "Smollm2 135M 8k Lc100K Mix1 Ep2");
+    let text = super::cmds::render_ls(&l);
+    assert!(text.contains("org/repo/model.gguf") && text.contains("Smollm2 135M 8k Lc100K Mix1 Ep2") && text.contains("Header name"), "{text}");
+    // `link` can still find it by the source name
+    assert_eq!(reg.resolve("org/repo/model.gguf").unwrap(), h);
+}
+
+#[test]
+fn old_registries_without_a_source_name_still_load_and_fall_back_to_the_ref_label() {
+    let h = "ab".repeat(32);
+    let old = format!(
+        r#"{{"version":1,"objects":{{"{h}":{{"size":5,"format":"gguf","header":{{"arch":null,"name":"Internal Name","quant":null}},"sha256":null,"refs":[{{"path":"/x/obj","app":"modelstore","label":"HuggingFaceTB/SmolLM2/model.safetensors","linked_at":"t"}}]}}}}}}"#
+    );
+    let reg: Registry = serde_json::from_str(&old).unwrap();
+    assert_eq!(reg.objects[&h].source_name, None);
+    let f = fx();
+    let l = ls(&f.store, &reg);
+    assert_eq!(l.objects[0].source_name.as_deref(), Some("HuggingFaceTB/SmolLM2/model.safetensors"));
+    assert_eq!(l.objects[0].name.as_deref(), Some("Internal Name"));
+    // and a registry without the field serializes without it (format unchanged for old readers)
+    assert!(!serde_json::to_string(&reg).unwrap().contains("source_name"));
+}
+
+#[test]
+fn imported_objects_are_named_after_the_original_file() {
+    let ops = Mock::real();
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    let a = f.put("appA/Qwen-7B-Q4.gguf", 1);
+    f.import(&ops);
+    let h = hash_file(&a).unwrap();
+    let reg = f.store.load().unwrap();
+    assert_eq!(reg.objects[&h].source_name.as_deref(), Some("Qwen-7B-Q4.gguf"));
+    assert_eq!(ls(&f.store, &reg).objects[0].source_name.as_deref(), Some("Qwen-7B-Q4.gguf"));
+}
+
+#[test]
+fn scan_labels_store_objects_as_modelstore_with_the_registry_name() {
+    let ops = Mock::real();
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    let a = f.put("appA/Qwen-7B-Q4.gguf", 1);
+    f.import(&ops);
+    let h = hash_file(&a).unwrap();
+    let scan_store = |f: &Fx| {
+        let w = walk(&WalkConfig { roots: vec![f.base.clone()], min_size: 0, prune: vec![], keep_unknown: false });
+        let mut inv = Inventory::from_walk(w);
+        for s in crate::sources::default_sources(&f.store.root).into_iter().filter(|s| s.name() == "modelstore") {
+            s.annotate(&mut inv);
+        }
+        inv.finish(true, &mut HashCache::load(None));
+        inv
+    };
+    let inv = scan_store(&f);
+    let rep = crate::report::build(&inv);
+    let row = rep.files.iter().find(|r| r.path == f.store.object_path(&h).display().to_string()).unwrap();
+    assert_eq!(row.app, "modelstore", "{row:?}");
+    assert_eq!(row.model, "Qwen-7B-Q4.gguf");
+    assert!(row.refs.iter().any(|r| r.starts_with("modelstore:")));
+    // without a registry the object is still labelled, by its hash
+    fs::remove_file(f.store.registry_path()).unwrap();
+    let rep = crate::report::build(&scan_store(&f));
+    let row = rep.files.iter().find(|r| r.path == f.store.object_path(&h).display().to_string()).unwrap();
+    assert_eq!(row.app, "modelstore");
+    assert_ne!(row.model, "unknown");
+}
+
+// ---- undo of a link: empty folders, summary ------------------------------------------------
+
+fn do_link(f: &Fx, ops: &Mock, target: Target, opts: &LinkOpts, lm: &Path) -> (String, PathBuf, String) {
+    let ol = no_ollama(f);
+    let mut reg = f.store.load().unwrap();
+    let h = reg.objects.keys().next().unwrap().clone();
+    let mut plan = link::plan(&reg, &f.store, ops, &ol, &h, &target, opts, &Policy::auto(), lm).unwrap();
+    let cx = Ctx { store: &f.store, env: &f.env, ops, ollama: &ol, policy: Policy::auto() };
+    let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
+    assert_eq!(plan.status, Status::Replaced, "{:?}", plan.status);
+    (run, plan.dest.clone().unwrap(), h)
+}
+
+fn lm_opts() -> LinkOpts {
+    LinkOpts { publisher: Some("bartowski".into()), repo: Some("SmolLM2-GGUF".into()), name: Some("smol-q4".into()) }
+}
+
+#[test]
+fn undo_of_a_link_removes_the_folders_the_link_created_but_never_the_root() {
+    let ops = Mock { remove_trashed: true, ..Mock::real() };
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    imported_one(&f, &ops);
+    let lm = f.base.join("lmstudio/models"); // does not exist yet
+    let (run, dest, _) = do_link(&f, &ops, Target::LmStudio, &lm_opts(), &lm);
+    assert!(dest.is_file());
+    let recs = read_all(&f.env.journal_dir);
+    let created: Vec<PathBuf> = journal::latest(&recs.iter().find(|(r, _)| *r == run).unwrap().1).into_iter().find(|r| r.kind == Kind::Link).unwrap().created_dirs.unwrap();
+    assert_eq!(created, vec![lm.join("bartowski/SmolLM2-GGUF"), lm.join("bartowski")], "deepest first, root excluded");
+    let mut up = undo::plan(&f.env, &ops, &undo::Select::Run(&run)).unwrap();
+    let text = undo::render_human(&up);
+    assert!(!text.contains("free ?") && text.contains("extra disk needed 0 B."), "{text}");
+    undo::apply(&mut up, &f.env, &ops, None).unwrap();
+    assert!(!dest.exists());
+    assert!(!lm.join("bartowski").exists(), "created folders are gone");
+    assert!(lm.exists(), "the models root stays");
+    let text = undo::render_human(&up);
+    assert!(!text.contains("free ?") && text.contains("extra disk needed 0 B."), "{text}");
+}
+
+#[test]
+fn undo_of_a_link_keeps_folders_that_existed_or_are_not_empty() {
+    let ops = Mock { remove_trashed: true, ..Mock::real() };
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    imported_one(&f, &ops);
+    let lm = f.base.join("lmstudio/models");
+    // the publisher folder already existed and holds another model
+    fs::create_dir_all(lm.join("bartowski/Other-GGUF")).unwrap();
+    fs::write(lm.join("bartowski/Other-GGUF/other.gguf"), b"x").unwrap();
+    let (run, dest, _) = do_link(&f, &ops, Target::LmStudio, &lm_opts(), &lm);
+    // the user drops a file next to the link
+    fs::write(dest.parent().unwrap().join("notes.txt"), b"mine").unwrap();
+    let mut up = undo::plan(&f.env, &ops, &undo::Select::Run(&run)).unwrap();
+    undo::apply(&mut up, &f.env, &ops, None).unwrap();
+    assert!(!dest.exists());
+    assert!(dest.parent().unwrap().join("notes.txt").exists(), "a folder with other content stays");
+    assert!(lm.join("bartowski/Other-GGUF/other.gguf").exists());
+
+    // second link: the repo folder is new, the publisher folder pre-exists -> only the repo folder goes
+    let f2 = fx();
+    imported_one(&f2, &ops);
+    let lm2 = f2.base.join("lm/models");
+    fs::create_dir_all(lm2.join("bartowski")).unwrap();
+    let (run2, dest2, _) = do_link(&f2, &ops, Target::LmStudio, &lm_opts(), &lm2);
+    let mut up = undo::plan(&f2.env, &ops, &undo::Select::Run(&run2)).unwrap();
+    undo::apply(&mut up, &f2.env, &ops, None).unwrap();
+    assert!(!dest2.parent().unwrap().exists());
+    assert!(lm2.join("bartowski").exists(), "a folder that existed before the link is never removed");
+}
+
+#[test]
+fn undo_of_a_path_link_never_removes_the_given_directory() {
+    let ops = Mock { remove_trashed: true, ..Mock::real() };
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    imported_one(&f, &ops);
+    let dir = f.base.join("models/llamacpp"); // created by the link
+    let (run, dest, _) = do_link(&f, &ops, Target::Path(dir.clone()), &LinkOpts::default(), Path::new("/unused"));
+    let mut up = undo::plan(&f.env, &ops, &undo::Select::Run(&run)).unwrap();
+    undo::apply(&mut up, &f.env, &ops, None).unwrap();
+    assert!(!dest.exists());
+    assert!(dir.is_dir(), "the user-given directory stays");
+}
+
+#[test]
+fn failed_link_does_not_leave_new_empty_folders_behind() {
+    let ops = Mock::real(); // the import must really clone, so this needs a clone-capable temp dir
+    if skip_unless_clones(&ops) {
+        return;
+    }
+    let f = fx();
+    imported_one(&f, &ops);
+    let lm = f.base.join("lmstudio/models");
+    let ol = no_ollama(&f);
+    let mut reg = f.store.load().unwrap();
+    let h = reg.objects.keys().next().unwrap().clone();
+    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::LmStudio, &lm_opts(), &Policy::auto(), &lm).unwrap();
+    // the clone is refused after the plan was made (e.g. the volume changed under us)
+    let refusing = Mock { clone_ok: false, ..Mock::real() };
+    let cx = Ctx { store: &f.store, env: &f.env, ops: &refusing, ollama: &ol, policy: Policy::auto() };
+    link::apply(&mut plan, &mut reg, &cx).unwrap();
+    assert!(matches!(&plan.status, Status::Skipped(r) if r.contains("cannot clone")), "{:?}", plan.status);
+    assert!(!lm.join("bartowski").exists());
+}
+
+
+// ---- hard links where clones are unavailable -------------------------------------------------
+
+fn no_clone_mock() -> Mock {
+    Mock { clone_ok: false, ..Mock::real() }
+}
+
+#[test]
+fn link_to_lmstudio_without_clones_needs_the_hard_link_opt_in() {
+    let real = Mock::real();
+    if skip_unless_clones(&real) {
+        return;
+    }
+    let f = fx();
+    let (_a, h) = imported_one(&f, &real);
+    let lm = f.base.join("lmstudio/models");
+    let ol = no_ollama(&f);
+    let reg = f.store.load().unwrap();
+    let ops = no_clone_mock();
+    let opts = LinkOpts { name: Some("m".into()), ..Default::default() };
+    // LM Studio files are not content-addressed: auto alone refuses
+    let p = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::LmStudio, &opts, &Policy::auto(), &lm).unwrap();
+    assert!(matches!(&p.status, Status::Skipped(r) if r == "filesystem cannot clone; hard link needs --allow-hardlink"), "{:?}", p.status);
+    assert_eq!(p.method, None);
+    // with the opt-in (or --method hardlink) it hard-links, and the object stays read-only
+    for policy in [Policy::new(crate::method::MethodChoice::Auto, true), Policy::new(crate::method::MethodChoice::Hardlink, false)] {
+        let ops = no_clone_mock(); // fresh: it records what the fake Trash received
+        let f2 = fx();
+        let (_a2, h2) = imported_one(&f2, &real);
+        let mut reg = f2.store.load().unwrap();
+        let lm2 = f2.base.join("lmstudio/models");
+        let mut plan = link::plan(&reg, &f2.store, &ops, &ol, &h2, &Target::LmStudio, &opts, &policy, &lm2).unwrap();
+        assert_eq!(plan.method, Some(crate::dedup::Method::Hardlink));
+        assert!(link::render_human(&plan).contains("Hard link to"));
+        let cx = Ctx { store: &f2.store, env: &f2.env, ops: &ops, ollama: &ol, policy };
+        let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
+        assert_eq!(plan.status, Status::Replaced, "{:?}", plan.status);
+        let (dest, obj) = (plan.dest.clone().unwrap(), f2.store.object_path(&h2));
+        assert_eq!(ino(&dest), ino(&obj), "the link and the store object are one file");
+        assert_eq!(fs::metadata(&obj).unwrap().mode() & 0o7777, 0o444, "the object stays read-only");
+        let rec = journal::latest(&read_all(&f2.env.journal_dir).into_iter().find(|(r, _)| *r == run).unwrap().1).into_iter().next().unwrap();
+        assert_eq!((rec.kind, rec.method.as_str()), (Kind::Link, "hardlink"));
+        // undo moves only the link's name to the Trash; the object is untouched
+        let mut up = undo::plan(&f2.env, &ops, &undo::Select::Run(&run)).unwrap();
+        undo::apply(&mut up, &f2.env, &ops, None).unwrap();
+        assert_eq!(ops.trashed.borrow().as_slice(), &[dest.clone()]);
+        assert!(f2.store.object_path(&h2).is_file());
+    }
+}
+
+#[test]
+fn link_to_ollama_without_clones_hard_links_the_blob_to_the_store_object() {
+    let real = Mock::real();
+    if skip_unless_clones(&real) {
+        return;
+    }
+    let f = fx();
+    let (_a, h) = imported_one(&f, &real);
+    let ol = no_ollama(&f);
+    let mut reg = f.store.load().unwrap();
+    let ops = no_clone_mock();
+    let opts = LinkOpts { name: Some("tiny:q4".into()), ..Default::default() };
+    // Ollama blobs are content-addressed, so plain `auto` is enough
+    let mut plan = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Ollama, &opts, &Policy::auto(), Path::new("/unused")).unwrap();
+    assert_eq!(plan.status, Status::Planned, "{:?}", plan.status);
+    assert_eq!(plan.method, Some(crate::dedup::Method::Hardlink));
+    let cx = Ctx { store: &f.store, env: &f.env, ops: &ops, ollama: &ol, policy: Policy::auto() };
+    let run = link::apply(&mut plan, &mut reg, &cx).unwrap();
+    assert_eq!(plan.status, Status::Replaced, "{:?}", plan.status);
+    let obj = f.store.object_path(&h);
+    let blob = ol.models.join("blobs").join(format!("sha256-{}", sha256_file(&obj).unwrap()));
+    assert_eq!(ino(&blob), ino(&obj), "Ollama's blob is now the store object's inode");
+    assert_eq!(fs::read(&blob).unwrap(), model_bytes(1));
+    assert_eq!(fs::metadata(&obj).unwrap().mode() & 0o7777, 0o444);
+    let recs = read_all(&f.env.journal_dir);
+    let lr = recs.iter().find(|(r, _)| *r == run).unwrap();
+    let rec = journal::latest(&lr.1).into_iter().find(|r| r.kind == Kind::Dedup && r.target == blob).unwrap();
+    assert_eq!((rec.method.as_str(), rec.state, rec.orig_mode), ("hardlink", State::Committed, 0o644));
+    // undo: Ollama's blob is an independent 0644 copy again, the object stays read-only
+    let mut up = undo::plan(&f.env, &ops, &undo::Select::Run(&run)).unwrap();
+    undo::apply(&mut up, &f.env, &ops, None).unwrap();
+    assert_ne!(ino(&blob), ino(&obj));
+    assert_eq!(fs::metadata(&blob).unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(fs::metadata(&obj).unwrap().mode() & 0o7777, 0o444);
+    assert_eq!(fs::read(&blob).unwrap(), model_bytes(1));
+}
+
+#[test]
+fn link_to_ollama_on_a_volume_with_neither_method_runs_nothing() {
+    let real = Mock::real();
+    if skip_unless_clones(&real) {
+        return;
+    }
+    let f = fx();
+    let (_a, h) = imported_one(&f, &real);
+    let ol = no_ollama(&f);
+    let reg = f.store.load().unwrap();
+    let ops = Mock { clone_ok: false, hardlink_ok: false, ..Mock::real() };
+    let p = link::plan(&reg, &f.store, &ops, &ol, &h, &Target::Ollama, &LinkOpts::default(), &Policy::auto(), Path::new("/unused")).unwrap();
+    assert!(matches!(&p.status, Status::Skipped(r) if r.contains("nothing was run") && r.contains("neither clone nor hard link")), "{:?}", p.status);
 }

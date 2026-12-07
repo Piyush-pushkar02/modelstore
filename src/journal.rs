@@ -58,6 +58,18 @@ pub struct Record {
     pub ref_run: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// For link records: the directories the link created, below the app's root. `None` in
+    /// journals written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_dirs: Option<Vec<PathBuf>>,
+    /// Hard-link records: permission bits the shared inode (the keeper) had before it was
+    /// write-protected, so undo can restore them. `None` when nothing was changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper_orig_mode: Option<u32>,
+    /// Hard-link records: how many names the keeper had before the link. Undo restores
+    /// `keeper_orig_mode` once the keeper is back to that many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper_nlink: Option<u64>,
 }
 
 /// Where state lives: journals and the global lock (tests point this at a tempdir).
@@ -198,6 +210,9 @@ pub fn base_record(run: &str, kind: Kind, target: &Path, keeper: &Path, hash: &s
         tmp: PathBuf::new(),
         ref_run: None,
         note: None,
+        created_dirs: None,
+        keeper_orig_mode: None,
+        keeper_nlink: None,
     }
 }
 

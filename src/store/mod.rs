@@ -9,7 +9,7 @@ pub mod import;
 pub mod link;
 pub mod pull;
 pub mod registry;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use crate::dedup::FileRef;
@@ -17,7 +17,7 @@ use crate::journal::{iso, now_ms};
 use crate::ops::Ops;
 use registry::{Header, Registry};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use crate::plat;
 use std::path::{Path, PathBuf};
 
 pub struct Store {
@@ -62,7 +62,7 @@ impl Store {
     }
     /// Device of the store volume (through the `Ops` seam so tests can fake another device).
     pub fn device(&self, ops: &dyn Ops) -> u64 {
-        let real = fs::metadata(nearest_existing(&self.root)).map(|m| m.dev()).unwrap_or(0);
+        let real = plat::stat(&nearest_existing(&self.root)).map(|m| m.dev).unwrap_or(0);
         ops.device_id(&self.root, real)
     }
     pub fn contains(&self, p: &Path) -> bool {
@@ -99,8 +99,8 @@ pub fn nearest_existing(p: &Path) -> PathBuf {
 }
 
 pub fn fileref_of(p: &Path) -> std::io::Result<FileRef> {
-    let m = fs::symlink_metadata(p)?;
-    Ok(FileRef { path: p.to_path_buf(), dev: m.dev(), ino: m.ino(), size: m.len(), mtime_ns: m.mtime() * 1_000_000_000 + m.mtime_nsec() })
+    let m = plat::lstat(p)?;
+    Ok(FileRef { path: p.to_path_buf(), dev: m.dev, ino: m.ino, size: m.size, mtime_ns: m.mtime_ns })
 }
 
 pub fn now_iso() -> String {
