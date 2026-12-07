@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Find, deduplicate and share local AI model weight files across apps (Ollama, Hugging Face, LM Studio, llama.cpp). Commands that change files are dry runs unless --apply."
 license = "MIT"
+repository = "https://github.com/Piyush-pushkar02/modelstore"
 
 [dependencies]
 anyhow = "1"

@@ -1,333 +1,305 @@
 # modelstore
 
-A small Rust CLI that finds local AI model weight files stored by different inference apps
-(Ollama, Hugging Face cache, LM Studio, llama.cpp), reports where the same bytes are stored
-more than once, and can deduplicate, import into a shared store, link, pull and clean them.
-Commands that change files are dry runs unless `--apply` (`pull` needs `--yes`).
+Find, deduplicate and share local AI model weight files across apps (Ollama, Hugging Face, LM Studio, llama.cpp).
 
-**Current state: Phase 4 (similarity analysis, read-only) on top of Phase 3 (shared content-addressed store).** `modelstore scan` is still strictly
-read-only (it only writes its hash cache at `~/.cache/modelstore/hashes.json`). `dedup`, `undo`,
-`clean --partial`, `store import`, `store gc` and `link` can modify files; all are **dry-run by
-default** and only act with `--apply`. `pull` lists and needs `--yes`. See "Phase 2" and
-"Phase 3" below.
+`modelstore` is a command-line tool written in Rust. It recognises model files by their content, reports where the same bytes are stored more than once, and can replace the extra copies with copy-on-write clones so the disk space comes back. Every command that changes files is a dry run unless you pass `--apply`, and nothing is ever hard-deleted.
 
-## Design: a generic core plus optional app plugins
+## Why
 
-The scanner identifies model weights by **file content**, not by where an app keeps them.
-Ollama blobs and Hugging Face blobs have no extension, apps change layouts, and the same
-GGUF may be copied into `~/Downloads`; a core that only knows app directories misses all of
-that. So:
+Model weights are large, and every inference app keeps its own copy. Pull the same model with Ollama, download it again through the Hugging Face cache, and drop a GGUF into LM Studio, and you have paid for it three times. The files rarely look alike from the outside: Ollama and Hugging Face blobs have no file extension, and apps move their layouts around between versions.
 
-1. **Generic core (always on, knows nothing about apps).** Walks `$HOME` (and any `--path`),
-   prunes noisy directories, stat-qualifies files by size (`--min-size`, default 50 MB; smaller
-   files are never opened), then sniffs the first ~16 bytes: GGUF, legacy GGML, safetensors,
-   PyTorch zip checkpoints (central directory has `data.pkl`) and legacy pickles (detected,
-   **never unpickled**), NumPy `.npy`, TFLite, ONNX (extension + protobuf sanity, low
-   confidence) and Core ML `.mlpackage`/`.mlmodelc` directories (one model, summed size).
-   Physical identity is `(device, inode)` after resolving symlinks, so symlinks and hard links
-   count once. Duplicates: group by size, hash only colliding sizes with BLAKE3 (cached by
-   `(dev, inode, size, mtime_ns)`), so exact duplicates are found anywhere under the roots.
-2. **Source plugins (optional, thin).** `trait Source { fn annotate(&self, inv: &mut Inventory) }`.
-   Ollama, Hugging Face, LM Studio and llama.cpp only annotate files the core already found:
-   friendly names and tags (only Ollama manifests know a blob is `qwen3:32b`), owning app,
-   reference lists, and app-specific statuses (`orphan`, `partial-download`). A file no plugin
-   claims is reported as app `unknown` with its path. A new app (Jan, GPT4All, ComfyUI, Docker)
-   is one new file in `src/sources/`.
+A survey of one real machine (see [docs/phase0-findings.md](docs/phase0-findings.md)) found 12 model files totalling 36 GiB. Ollama tags were already sharing 19 GiB between them, but the machine also held a Hugging Face download that had stalled with only metadata and sparse partial files in it, and several small models that no model manager knew about (an ONNX embedding model, a speech model, three GGUF files kept by an IDE). A tool that only knows each app's directory would have missed most of that.
 
-Header parsing is best effort and reads only header bytes: GGUF (architecture, name, file type
-/ quantization, context length, parameters) and safetensors (tensors, dtypes, params, sibling
-`config.json` for model type and quantization bits).
+## Features
 
-## Usage
+- **Detection by file content, not by app.** The scanner walks your home directory and any extra roots you give it, and identifies files from their first bytes. Names and locations do not matter.
+- **Formats:** GGUF, legacy GGML, safetensors, PyTorch zip checkpoints and legacy pickles (detected, never unpickled), NumPy `.npy`, TFLite, ONNX (extension plus a protobuf check, reported as low confidence) and Core ML `.mlpackage` / `.mlmodelc` directories (treated as one model, size summed). GGUF and safetensors headers are also parsed, best effort, for architecture, parameter count and quantization.
+- **App awareness.** Thin plugins for Ollama, Hugging Face, LM Studio and llama.cpp annotate what the scanner found with model names, tags, owning app and statuses such as `orphan` and `partial-download`. A file no plugin claims is reported under `unknown` with its path.
+- **Exact deduplication with copy-on-write clones.** Duplicates are found by size, then BLAKE3 hash, and replaced with APFS clones (or Linux reflinks). Each path stays an ordinary, independent-looking file; the data blocks are shared until one side is written to.
+- **Content-addressed store.** An optional shared store keyed by BLAKE3 hash. Import your existing models into it, then link them into other apps or pull new ones straight into it.
+- **Link into apps.** Expose a stored model to LM Studio, Ollama or any directory by cloning it into place.
+- **Pull.** Download from Hugging Face directly into the store with resume and SHA-256 verification.
+- **Clean partial downloads.** Find stalled downloads (Hugging Face `.incomplete` blobs, broken snapshots, `.part` files) and move them to the Trash.
+- **Analyze.** A read-only measurement of how much a chunk-level or tensor-level store would save beyond whole-file dedup.
+- **Live progress** on stderr for the walk, sniff and hash phases. It turns itself off when stderr is not a terminal, and never touches stdout or `--json` output.
 
-```
-cargo build --release
-modelstore scan [--path DIR]... [--root-only] [--min-size 50MB] [--prune PAT]...
-                [--no-default-prune] [--hash-all] [--json] [--verbose]
+## Install
+
+You need a Rust toolchain. Install it with [rustup](https://rustup.rs) if you do not have one.
+
+```sh
+cargo install --git https://github.com/Piyush-pushkar02/modelstore
 ```
 
-- Default root is `$HOME`; `--path` adds roots; `--root-only` skips `$HOME`.
-- Default prune list: `.git`, `node_modules`, `target`, `.Trash`, `Library/Caches/com.apple.*`,
-  `Library/Containers`, `Library/Group Containers`, `*.photoslibrary`, plus iCloud
-  placeholders (`Library/Mobile Documents`, `Library/CloudStorage`; opening them can trigger a
-  download). Patterns without `/` match a directory name, otherwise trailing path components;
-  `*` is a wildcard. Add with `--prune`, drop the defaults with `--no-default-prune`.
-- Symlinked directories are never followed; symlinked files resolve to their physical file.
-  Cloud "dataless" files are skipped.
-- `--verbose` lists large files that were not recognised as models.
-- Statuses: `exact-duplicate`, `shared`, `partial-download`, `orphan`, and
-  `same-model-different-bytes` (a name-based heuristic, not proof of equivalence).
-- Read-only: the only thing written is `~/.cache/modelstore/hashes.json`.
+Or from a clone:
 
-## Phase 2: safe deduplication
-
-```
-modelstore dedup [scan flags...] [--apply] [--allow-hardlink] [--trust-cache] [--json]
-modelstore undo  (--last | --run ID) [--apply] [--json]
-modelstore journal list [--json]
-modelstore journal show ID [--json]
-modelstore clean --partial [--apply] [--min-age-secs 3600] [--json]
+```sh
+git clone https://github.com/Piyush-pushkar02/modelstore
+cd modelstore
+cargo install --path .
 ```
 
-`dedup` takes every `scan` flag (`--path`, `--root-only`, `--min-size`, `--prune`, ...). Without
-`--apply` it prints the plan and changes nothing: per exact-duplicate group the keeper, the files
-to replace, the method, the reclaimable bytes and every skip reason, then a summary (groups,
-files replaced/skipped, bytes, method counts, run id). Dry runs take no lock and write no journal.
+### Platforms
 
-### What counts as a duplicate, and what is skipped
+| Platform | Status |
+|---|---|
+| macOS on APFS | Developed and tested here. Clones use `clonefile(2)`. |
+| Linux on Btrfs or XFS (reflink enabled) | Written (`FICLONE` ioctl) but never run on real hardware. |
+| Linux on a filesystem without reflinks (ext4, for example) | `scan`, `analyze` and `journal` work. `dedup` skips files with "filesystem does not support clones" unless you pass `--allow-hardlink`. |
+| Windows | Not supported. The code uses Unix-only APIs and will not build. |
 
-Same size + same BLAKE3 and distinct `(dev, inode)`. Files that already share an inode are one
-physical file, never a duplicate. A target is **skipped, with the reason printed**, when it is:
-on a different filesystem than the keeper; a dataless/iCloud file; an HF `.incomplete` file; not
-owned or not writable by you, or in a directory you cannot write; a Core ML directory (directory
-models are out of scope); under `--min-size` (never examined); changed since the scan; has other
-hard links (replacing one name would free nothing); already deduplicated by an earlier run (the
-journal remembers which inode pairs share storage, so a second run does not re-clone them or swap
-keeper and target roles); or on a filesystem without clones (unless `--allow-hardlink`).
+The unit and integration tests run against temporary directories and fake the clone, free-space, Trash and Ollama calls where needed, so `cargo test` does not need a particular filesystem. See [Limitations](#limitations-and-roadmap) for what has not been exercised on real systems.
 
-### Keeper rule
+## Quick start
 
-1. A file owned by a **content-addressed store**: an Ollama blob or an HF blob (in a `blobs/` dir
-   and referenced by that plugin). Those apps verify digests and never rewrite a blob in place.
-2. Otherwise the **oldest mtime**.
-3. Tie-break: **lexicographic path**.
+Scan for model files. This is read-only (it only writes a hash cache):
 
-The keeper is never modified: not its bytes, not its metadata.
-
-### Method per target
-
-1. **Clone**: macOS `clonefile(2)` on APFS, Linux `FICLONE` ioctl on btrfs/XFS (the Linux path is
-   written but untested here). It errors if a clone is impossible; it never falls back to a byte copy.
-2. **Hard link**, only with `--allow-hardlink`. The two paths then share ONE inode, so a write
-   through either changes both (the plan prints a warning). Hard-linked targets keep the keeper's
-   metadata, because touching it would modify the keeper.
-3. Otherwise skip: "filesystem does not support clones".
-
-### Safety model
-
-Per target, under a global exclusive `flock` on `~/.cache/modelstore/lock` held for the whole run
-(a second mutating run fails immediately):
-
-1. Re-stat keeper and target: size, mtime and inode must match the scan. Unless `--trust-cache`,
-   re-hash both now (the cache is only a hint). Any mismatch: skip as "changed since scan".
-2. Create the clone/link at `.<name>.modelstore-tmp-<runid>` in the target's own directory.
-3. Copy the target's permissions, mtime/atime and (best effort) xattrs onto the temp file.
-4. Append a `pending` record to `~/.cache/modelstore/journal/<run-id>.jsonl` and fsync it (run id,
-   timestamp, target, keeper, hash, size, original inode/mtime/mode, method, new inode, temp path).
-5. Re-stat both once more, then `rename(tmp, target)` (atomic) and fsync the directory.
-6. Append a `committed` record and fsync.
-
-**Invariant: the target path always exists with identical content at every step.** The only step
-that changes what the name points at is the atomic rename, between two files holding the same
-bytes. Rename-over is safe even if an app (a running Ollama server) has the old file mmapped: the
-old inode lives until it is closed.
-
-**Crash recovery.** At the start of every mutating command (`dedup --apply`, `undo --apply`,
-`clean --partial --apply`), after taking the lock, pending records with no matching committed
-record are reconciled: the leftover temp file is removed; if the target already has the new inode
-and its hash matches, the record is marked `committed`, otherwise `aborted`. A torn last journal
-line from a power cut is ignored (and never glued to a new record).
-
-Known limits of the safety net: `--trust-cache` skips the pre-swap re-hash, so a same-size,
-same-mtime, same-inode edit would go unnoticed; the final re-stat only compares size, mtime and
-inode, so a write that lands between the last re-stat and the rename, with an unchanged mtime, is
-not detectable. Apps that rewrite model files in place (not Ollama or HF blobs) can later
-"un-share" a clone by writing to it, which is harmless for a clone (copy-on-write) but changes both
-paths for a hard link.
-
-### Undo semantics
-
-`undo --last` (the latest dedup run that still has replacements) or `--run <id or prefix>`. It is
-a dry run unless `--apply`. For each committed replacement, newest first: check the target is still
-the file we created (inode) and unmodified (hash), make a **real byte copy** (never a clone) into a
-temp file in the same directory, verify its hash, restore metadata, journal it, and rename it
-over the target. Before starting it checks that free space is at least the bytes needed per volume,
-and **refuses** otherwise (also shown in the dry run).
-
-Undo restores **independence, not identity**: each path owns its own bytes again, and since the
-original bytes were identical to the keeper's, nothing is lost. The original inode number is not
-restored. A file modified after dedup is left alone and reported. Undo runs are journaled the same
-way (`journal list` shows them as kind `undo`).
-
-### clean --partial
-
-Lists partial downloads found by the app plugins (HF `.incomplete` blobs, snapshot dirs whose
-weight shards are missing, `.part` files) with the **allocated** bytes (sparse files count only
-what is on disk). `--apply` moves them to the OS Trash (`trash` crate; macOS uses
-NSFileManager), never a hard delete. Entries modified within `--min-age-secs` (default one hour)
-are skipped since a download may still be running. A useless snapshot dir holds only symlinks and
-frees nothing by itself; the small metadata blobs it pointed to stay behind. Disk space comes
-back when the Trash is emptied.
-
-### Limitations
-
-- Directory models (Core ML) are never touched.
-- One keeper per group: copies on another filesystem than the keeper are skipped, not given their
-  own keeper.
-- APFS gives no cheap way to ask "do these two files share blocks?", so already-shared pairs are
-  recognised from the journal only; clones made by other tools are re-cloned (harmless).
-- Reclaimed bytes are the logical size of each replaced file; `df` shows the real gain only
-  after the old blocks are freed.
-- Linux reflink support is untested here (no Linux or btrfs/XFS at hand).
-
-## Phase 3: shared content-addressed store
-
-```
-modelstore store import [scan flags] [PATH...] [--apply] [--trust-cache] [--json]
-modelstore store ls     [--json]
-modelstore store verify [--json]
-modelstore store gc     [--apply] [--json]
-modelstore link <hash-prefix | model name> --to lmstudio|ollama|path:<dir>
-                [--publisher P] [--repo R] [--name N] [--apply] [--json]
-modelstore pull hf:<org>/<repo>[/<file>] [--revision R] [--include GLOB]... [--yes] [--endpoint URL]
-global:  --store <dir>      (default: $MODELSTORE_HOME, else ~/.modelstore)
+```sh
+modelstore scan
 ```
 
-### Store layout
-
 ```
-<store>/objects/blake3/<first 2 hex>/<64 hex>   read-only (0444) model files, named by BLAKE3
-<store>/registry.json                           object hash -> {size, format, header {arch,name,quant},
-                                                sha256 (lazy), refs [{path, app, label, linked_at}]}
-<store>/tmp/                                    .part files of `pull`, Modelfiles
+┌────────────────────────────────────────┬──────────────────────┬─────────────┬──────────┬────────────┬────────────┬────────┐
+│ model                                  ┆ app / refs           ┆ format      ┆ quant    ┆ size       ┆ modified   ┆ status │
+╞════════════════════════════════════════╪══════════════════════╪═════════════╪══════════╪════════════╪════════════╪════════╡
+│ qwen3                                  ┆ ollama:32b           ┆ gguf        ┆ Q4_K_M   ┆ 18.81 GiB  ┆ 2025-12-17 ┆ ok     │
+│ [qwen3] 32.8B                          ┆                      ┆             ┆          ┆            ┆            ┆        │
+│ qwen3                                  ┆ ollama:14b           ┆ gguf        ┆ Q4_K_M   ┆ 8.64 GiB   ┆ 2025-12-17 ┆ shared │
+│ [qwen3] 14.8B                          ┆ ollama:14b-16k       ┆             ┆          ┆            ┆            ┆        │
+│                                        ┆ ollama:14b-32k       ┆             ┆          ┆            ┆            ┆        │
+│ mlx-community/Qwen2.5-7B-Instruct-4bit ┆ hf:model.safetensors ┆ safetensors ┆ 4bit g64 ┆ 3.99 GiB   ┆ 2026-01-05 ┆ ok     │
+│ [qwen2]                                ┆                      ┆             ┆          ┆            ┆            ┆        │
+│ llama3.2                               ┆ ollama:3b-16k        ┆ gguf        ┆ Q4_K_M   ┆ 1.88 GiB   ┆ 2025-12-17 ┆ shared │
+│ [llama] 3.2B                           ┆ ollama:latest        ┆             ┆          ┆            ┆            ┆        │
+│ amazon/chronos-bolt-base               ┆ hf:model.safetensors ┆ safetensors ┆ F32      ┆ 783.16 MiB ┆ 2026-06-22 ┆ ok     │
+│ [t5] 205M                              ┆                      ┆             ┆          ┆            ┆            ┆        │
+│ Salesforce/moirai-1.0-R-small 14M      ┆ hf:model.safetensors ┆ safetensors ┆ F32      ┆ 52.76 MiB  ┆ 2026-06-10 ┆ ok     │
+└────────────────────────────────────────┴──────────────────────┴─────────────┴──────────┴────────────┴────────────┴────────┘
+
+Totals (6 physical weight files):
+  total on disk                 34.14 GiB
+  already shared (saved)        19.16 GiB  (2 shared file(s))
+  exact-duplicate reclaimable   0 B
+  partial-download waste        0 B
+  orphans                       0 B
 ```
 
-`registry.json` is written atomically (temp file + fsync + rename, then fsync of the directory). A
-crash leaves the old registry; a leftover `registry.json.tmp` is ignored and replaced by the next
-save. A corrupt `registry.json` is an error, never silently replaced by an empty one.
+Preview what deduplication would do. Nothing changes:
+
+```sh
+modelstore dedup
+```
+
+Perform it:
+
+```sh
+modelstore dedup --apply
+```
+
+Changed your mind? Make the replaced files independent byte copies again:
+
+```sh
+modelstore undo --last --apply
+```
+
+Other things worth trying: `modelstore clean --partial` to list stalled downloads, `modelstore store import` to move your models into a shared store, and `modelstore analyze` to see whether finer-grained sharing would help on your disk.
+
+By default the scan covers your whole home directory, which can take a while on a large one (about 13 s for 2.5 million entries on the development machine). Use `--root-only --path DIR` to restrict it.
+
+## Commands
+
+Global options, valid on every command:
+
+| Option | Meaning |
+|---|---|
+| `--store DIR` | Store directory used by `store`, `link` and `pull`. Default: `$MODELSTORE_HOME`, else `~/.modelstore`. One store serves one filesystem. |
+| `--no-progress` | Do not draw live progress on stderr. Progress is also off when stderr is not a terminal or `TERM=dumb`. `NO_COLOR` keeps it but drops the colors. |
+
+### Scan flags
+
+`scan`, `dedup`, `analyze` and `store import` share these.
+
+| Flag | Meaning |
+|---|---|
+| `--path DIR` | Extra root to scan (repeatable). The default root is `$HOME`. |
+| `--root-only` | Do not scan `$HOME`; scan only the `--path` roots. |
+| `--min-size SIZE` | Only files at least this large are opened. Default `50MB`. Decimal units (`50MB`, `1G`, `4096`). |
+| `--prune PATTERN` | Extra directory pattern to skip (repeatable). A pattern without `/` matches a directory name; otherwise it matches trailing path components. `*` is a wildcard. |
+| `--no-default-prune` | Drop the built-in prune list: `.git`, `node_modules`, `target`, `.Trash`, `Library/Caches/com.apple.*`, `Library/Containers`, `Library/Group Containers`, `*.photoslibrary`, and the iCloud locations `Library/Mobile Documents` and `Library/CloudStorage`. |
+| `--hash-all` | Hash every file instead of only files whose size collides. |
+| `--json` | Emit structured JSON instead of a table. |
+| `-v`, `--verbose` | List large files that were not recognised as models. |
+
+Symlinked directories are never followed. Symlinked files resolve to their physical file, and a physical file is identified by `(device, inode)`, so symlinks and hard links count once. Cloud placeholder ("dataless") files are skipped.
 
 ### Commands
 
-- **`store import`** takes every `scan` flag. With PATH arguments (files or directories) only those
-  are scanned; with none it imports every model file the scanner finds (default root `$HOME`).
-  Per file: (1) clone it into `objects/` (temp file + journaled atomic rename; skipped if the object
-  already exists with the same hash), (2) replace the original path with a clone of the object using
-  the Phase 2 transaction (`dedup::apply_one`: re-stat, re-hash, temp clone, metadata copied, journal
-  `pending`, atomic rename, `committed`), (3) add a ref. The app's path keeps existing with identical
-  bytes at every step, so apps keep working, and duplicates across apps collapse onto one object.
-  Re-importing is a no-op. Because the replacement is an ordinary dedup journal record, **`undo`
-  restores independent copies of imported files** (the object stays in the store).
-- **`store ls`**: objects with size, format, quant, refs and totals (stored vs. as independent copies).
-- **`store verify`** (read-only): re-hash every object, report corruption, missing and unregistered
-  objects, and check every ref path still exists with the same hash. Exit code 1 on problems.
-- **`store gc`**: an object with no live refs (every ref path gone or holding different bytes, or the
-  object is not in the registry) is listed; dry-run by default. `--apply` moves them to the Trash
-  through the same `trash` abstraction as `clean` (never a hard delete) and prunes dead refs of the
-  objects that stay. Objects made by `pull` carry a store-owned ref (their own path) and are never
-  collected.
-- **`link`** exposes a stored model to another app by cloning it into place (never overwriting an
-  existing path). The query is a 4+ char hash prefix or a name (header name, ref label or file name).
-  - `lmstudio`: `~/.lmstudio/models/<publisher>/<repo>/<file>.gguf`; publisher and repo come from the
-    object's refs (an LM Studio path, or a pulled `org/repo`), else `modelstore/<header name>`;
-    `--publisher/--repo/--name` override. GGUF only.
-  - `path:<dir>`: `<dir>/<file>` for llama.cpp or anything else.
-  - `ollama`: **modelstore never writes Ollama's blob or manifest formats.** It writes a Modelfile
-    containing `FROM <store object path>`, runs `ollama create <name> -f <Modelfile>` through the
-    mockable `OllamaCli` trait, then replaces the resulting `blobs/sha256-<sha256>` file with a clone
-    of the store object through the Phase 2 transaction. **Ollama copies the file into its own store
-    first, so it briefly needs the model's size in extra free space** until the dedup step. GGUF only.
-    `undo` makes the blob an independent copy again but does not remove the Ollama model: use
-    `ollama rm <name>`.
-  - **Hugging Face cache is not supported as a target** (`--to hf` is refused). Its layout
-    (`blobs/` + `snapshots/` symlinks, `refs/`) is internal to `huggingface_hub`. Load from a path
-    instead: `link ... --to path:<dir>` and point your code at that file.
-  - Every link is journaled (kind `link`) and recorded as a ref. **`undo` of a link moves the file the
-    link created to the Trash** and nothing else: it checks that the path still holds the inode and
-    bytes we created and leaves anything the user changed or made alone. The ref stays in
-    `registry.json` until `store gc --apply` prunes it (`store verify` reports it as dangling).
-- **`pull hf:<org>/<repo>[/<file>]`** resolves the file list from `GET /api/models/<repo>/revision/<rev>?blobs=true`
-  (`siblings`), prints the files and total size, and downloads only with `--yes`. `--include GLOB`
-  (repeatable, `*` and `?`) filters; with no file and no `--include` every file of the repo is
-  listed. Downloads go through `GET /<repo>/resolve/<rev>/<file>` following redirects, into a
-  `.part` file in `<store>/tmp/`; a partial file is resumed with an HTTP `Range` request (a server that
-  ignores Range restarts the file). The SHA-256 is checked against `siblings[].lfs.sha256`, else the
-  `x-linked-etag` header of the resolve URL; a mismatch aborts, deletes the `.part` and keeps
-  nothing; files with no published checksum (non-LFS) are stored with a warning. Then the BLAKE3 is
-  computed and the file is atomically renamed into `objects/` with a ref (app `modelstore`, label
-  `<repo>/<file>`). Free space is checked against the total size before anything is downloaded. The
-  token is read **only** from `HF_TOKEN`, sent as a Bearer header only to the API host (never to a
-  redirect target on another host) and never printed. `--endpoint` or `$MODELSTORE_HF_ENDPOINT`
-  changes the base URL (used by the tests, which run a local in-process server).
+| Command | What it does | Changes files? |
+|---|---|---|
+| `scan` | Walk, identify model files by content, and report totals, duplicates, partial downloads and orphans. Statuses: `exact-duplicate`, `shared`, `partial-download`, `orphan`, and `same-model-different-bytes` (a name-based heuristic, not proof). | No |
+| `dedup [--apply] [--allow-hardlink] [--trust-cache]` | Replace exact duplicates with clones. Without `--apply` it prints the plan: keeper, files to replace, method, reclaimable bytes and every skip reason. `--allow-hardlink` permits hard links on filesystems without clones (linked paths then share writes). `--trust-cache` skips the pre-swap re-hash. | With `--apply` |
+| `undo (--last \| --run ID) [--apply]` | Turn files replaced by a run back into independent byte copies. `--run` takes a run id or a unique prefix. Checks free space first and refuses if there is not enough. | With `--apply` |
+| `journal list` / `journal show ID` | Inspect past runs. Read-only. | No |
+| `clean --partial [--apply] [--min-age-secs N]` | List partial downloads with their allocated size; `--apply` moves them to the OS Trash. Entries modified within `--min-age-secs` (default 3600) are skipped because a download may still be running. | With `--apply` |
+| `store import [PATH...] [--apply] [--trust-cache]` | Clone model files into the store and replace the originals with clones of the stored objects. With no `PATH`, imports every model file the scanner finds. | With `--apply` |
+| `store ls` | List objects with size, format, quantization and refs, plus stored versus as-independent-copies totals. | No |
+| `store verify` | Re-hash every object and check every ref still holds the same bytes. Exits 1 on problems. | No |
+| `store gc [--apply]` | Find objects with no live refs. `--apply` moves them to the Trash and prunes dead refs. | With `--apply` |
+| `link QUERY --to TARGET [--publisher P] [--repo R] [--name N] [--apply]` | Clone a stored model into another app. `QUERY` is a hash prefix (4 or more hex characters) or a model name. `TARGET` is `lmstudio`, `ollama` or `path:<dir>`. | With `--apply` |
+| `pull hf:<org>/<repo>[/<file>] [--revision R] [--include GLOB]... [--yes] [--endpoint URL]` | List, and with `--yes` download, files from Hugging Face into the store. Default revision `main`. | With `--yes` |
+| `analyze [--pairs A B]... [--chunk-min] [--chunk-avg] [--chunk-max] [--top N]` | Measure chunk-level and tensor-level sharing. Read-only apart from its caches. | No |
 
-### Safety model
+Details worth knowing:
 
-- Every mutating command is dry-run by default (`--apply`; `pull` needs `--yes`), takes the global
-  lock and runs crash recovery first.
-- Every replacement of an existing path goes through the journaled Phase 2 transaction. New files
-  (store objects, link targets) are written to a temp name in their own directory and renamed in
-  with a guard that refuses to overwrite; a crash leaves at most a temp file that recovery removes.
-- Every external side effect sits behind a trait (`Ops`: clone, device id, free space, Trash;
-  `OllamaCli`; `HfClient`), so tests fake them.
-- Objects are 0444 and are clones of the files they came from, so a write through an app path
-  (copy-on-write) can never reach the object.
-- Known limits: the destination-exists guard and the final rename are not one atomic step (a
-  file created in that instant would be overwritten); `store gc` is not journaled (the Trash is its
-  undo); interrupted `pull`s leave a resumable `.part` file.
+- **Keeper rule.** For each duplicate group the keeper is, in order: a file owned by a content-addressed app store (an Ollama blob or a Hugging Face blob), otherwise the oldest by modification time, otherwise the lexicographically smallest path. The keeper is never modified.
+- **`dedup` skips, and says why,** targets that are on another filesystem than the keeper, dataless, Hugging Face `.incomplete` files, not owned or writable by you, Core ML directories, under `--min-size`, changed since the scan, hard-linked elsewhere (replacing one name would free nothing), or already deduplicated by an earlier run.
+- **`undo` restores independence, not identity.** Each path gets its own bytes back; the original inode number is not restored. A file modified after dedup is left alone and reported. Undo of a `link` moves the file the link created to the Trash.
+- **`link --to lmstudio`** writes `~/.lmstudio/models/<publisher>/<repo>/<file>.gguf`. Publisher and repo come from the object's refs, else `modelstore/<name>`; `--publisher`, `--repo` and `--name` override. GGUF only.
+- **`link --to path:<dir>`** writes `<dir>/<file>`, for llama.cpp or anything else.
+- **`link --to ollama`** never writes Ollama's own blob or manifest formats. It writes a Modelfile with `FROM <store object>`, runs `ollama create`, then replaces the resulting blob with a clone of the store object. Ollama copies the file first, so you briefly need the model's size in free space. GGUF only. Undo does not remove the Ollama model; use `ollama rm`.
+- **`link --to hf` is refused.** The Hugging Face cache layout is internal to `huggingface_hub`. Link to a `path:` instead and point your code at the file.
+- **`pull`** checks the SHA-256 against the published value (`lfs.sha256`, else the `x-linked-etag` header), resumes partial downloads with HTTP `Range`, checks free space first, and aborts and discards on a mismatch. Files with no published checksum are stored with a warning. The token is read only from `$HF_TOKEN`, sent only to the API host (never to a redirect target on another host) and never printed. `--endpoint` or `$MODELSTORE_HF_ENDPOINT` changes the base URL.
+- **`analyze`** takes the scan flags. With no `--pairs` it compares every model file pairwise (all pairs under 20 files, else within one format). `--pairs A B` compares just those two files and does not scan.
 
-### Cross-volume rule
+### Locations of app data
 
-Clones cannot cross filesystems, and modelstore never falls back to a byte copy. If a file's device
-differs from the store's, `store import` refuses it with a message naming `--store`; `link` refuses a
-destination on another volume the same way. **One store serves one volume**: for a second drive, make
-another store there (`--store /Volumes/Data/.modelstore`; or set `MODELSTORE_HOME`). The default store
-needs a clone-capable filesystem (APFS, btrfs, XFS).
+| App | Where it looks |
+|---|---|
+| Ollama | `$OLLAMA_MODELS`, else `~/.ollama/models` |
+| Hugging Face | `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub` |
+| LM Studio | `~/.lmstudio/models`, `~/.cache/lm-studio/models` |
+| llama.cpp | `~/Library/Caches/llama.cpp`, `~/.cache/llama.cpp` |
 
-## Phase 4: similarity analysis (read-only)
+These only affect annotation. The scanner finds model files anywhere under the scan roots regardless.
+
+## Safety model
+
+This is the part to read before you run `--apply`.
+
+**Defaults.** Every command that changes files is a dry run unless you pass `--apply` (`pull` needs `--yes`). A dry run prints the full plan, takes no lock and writes no journal. `scan` is strictly read-only; the only thing it writes is its hash cache.
+
+**Nothing is hard-deleted.** Anything removed (`clean --partial`, `store gc`, and the file a `link` created when you undo it) goes to the OS Trash, never a permanent delete. The one exception is temporary files modelstore itself created and did not finish using, which crash recovery removes. Disk space from trashed files comes back when you empty the Trash.
+
+**Journaled, atomic replacement.** Replacing a duplicate with a clone happens per file, under a global exclusive `flock` held for the whole run (a second mutating run fails immediately):
+
+1. Re-stat the keeper and the target. Size, mtime and inode must match what the scan saw. Unless you passed `--trust-cache`, re-hash both now, so a stale cache cannot cause a wrong replacement. Any mismatch skips the file as "changed since scan".
+2. Create the clone at `.<name>.modelstore-tmp-<runid>` in the target's own directory.
+3. Copy the target's permissions, timestamps and (best effort) extended attributes onto it.
+4. Append a `pending` record to the journal and fsync it.
+5. Re-stat once more, then atomically `rename` the temp file over the target and fsync the directory.
+6. Append a `committed` record and fsync.
+
+**The invariant: the target path always exists with identical content, at every step.** The only step that changes what the name points to is the atomic rename, and it swaps between two files holding the same bytes. This is also safe if an app has the old file memory-mapped, because the old inode lives until it is closed.
+
+**Crash recovery.** At the start of every mutating command, after taking the lock, modelstore reconciles any `pending` record that has no matching `committed` record. The leftover temp file is removed. If the target already holds the new inode and its hash matches, the record is marked `committed`; otherwise `aborted`. A torn last journal line from a power cut is ignored and never glued to a new record.
+
+**Same filesystem only.** Clones cannot cross filesystems and modelstore never falls back to a byte copy. A file on another filesystem than its keeper is skipped. `store import` and `link` refuse to cross onto another volume than the store and name `--store` in the message. One store serves one volume; for a second drive, make another store there (`--store /Volumes/Data/.modelstore`, or set `MODELSTORE_HOME`).
+
+**Hard links are opt-in.** A hard link makes two paths share one inode, so a write through either changes both. That is why it needs `--allow-hardlink` and why the plan prints a warning. Clones are copy-on-write and have no such problem.
+
+**Store objects are protected.** Objects in the store are mode `0444` and are themselves clones of the files they came from, so a write through an app's path cannot reach the object.
+
+**Undo.** Every replacement is in the journal, and `undo` reverses it by writing a real byte copy (never a clone) to a temp file, verifying its hash, restoring metadata and renaming it over the target. It refuses if free space is below what the copies need (the dry run shows this too), and leaves any file you modified since.
+
+**Known limits of the safety net.** These are real, and small:
+
+- `--trust-cache` skips the pre-swap re-hash, so an edit that keeps the same size, mtime and inode would go unnoticed.
+- The final re-stat compares only size, mtime and inode, so a write landing between it and the rename with an unchanged mtime is not detectable.
+- The "destination does not exist" guard used by `link` and `store import`, and the final rename, are not one atomic step: a file created in that instant would be overwritten.
+- `store gc` is not journaled; the Trash is its undo.
+- Apps that rewrite model files in place can un-share a clone by writing to it. That is harmless for a clone, but changes both paths for a hard link.
+- Clones made by other tools are not recognised as already shared (APFS has no cheap way to ask), so they get re-cloned. This is harmless. Pairs made by modelstore itself are remembered through the journal.
+
+## How it works
 
 ```
-modelstore analyze [scan flags] [--pairs A B]... [--chunk-min 256KiB] [--chunk-avg 1MiB]
-                   [--chunk-max 4MiB] [--top 40] [--json]
+walk  ->  sniff  ->  hash (cached)  ->  group  ->  clone swap
 ```
 
-Measures, without changing anything, how much a chunk-level or tensor-level store would save over
-whole-file dedup. With no `--pairs` it analyzes every model file the scanner finds, pairwise (all pairs
-when there are fewer than 20 files, else within one format). `--pairs A B` (repeatable) compares only
-those files and does not scan. Per pair it reports three levels:
+1. **Walk.** A parallel directory walk (`jwalk`) prunes noisy directories and stat-qualifies each file by size. Files under `--min-size` are never opened. Results are sorted by path so output is deterministic.
+2. **Sniff.** The first bytes of each candidate identify the format. Headers of GGUF and safetensors files are parsed for names, architecture and quantization.
+3. **Annotate.** Source plugins (`src/sources/`, one file per app) attach names, tags and statuses to files the core already found. Supporting another app means adding one file there.
+4. **Hash with a cache.** Only files whose size collides with another are hashed (BLAKE3), unless `--hash-all`. Results are cached by `(device, inode, size, mtime)`, so a repeat run on unchanged files is all cache hits.
+5. **Group.** Same size and same hash, with distinct `(device, inode)`, is an exact duplicate group. A keeper is chosen by the rule above.
+6. **Clone swap.** The journaled transaction described in the safety model replaces each target with a clone of the keeper.
 
-1. **Whole file**: BLAKE3 equality.
-2. **Content-defined chunks**: FastCDC (`fastcdc` v2020) at 256 KiB / 1 MiB / 4 MiB by default,
-   BLAKE3 per chunk; shared bytes and % of each file. Chunk lists are cached in
-   `~/.cache/modelstore/chunks/<file blake3>.bin` (parameters are in the header; other parameters
-   are a miss). Files are memory-mapped and processed in parallel.
-3. **Tensors**: safetensors `data_offsets` and the full GGUF tensor table (length = distance to the
-   next tensor, so it may include alignment padding), BLAKE3 per tensor, matched across files by hash
-   regardless of name; also tensors with the same name/shape/dtype but different bytes. Cached in
-   `~/.cache/modelstore/tensors/<file blake3>.json`. Cross-format matches (GGUF vs HF) are expected to
-   be rare: llama.cpp's conversion permutes some Q/K weights and quantization changes the bytes.
+The store (`store import`, `link`, `pull`) reuses the same transaction: importing clones the file into the store, then swaps the original path for a clone of the stored object.
 
-The summary gives total model bytes, the estimated size after whole-file, chunk and tensor dedup, and
-a one-line verdict. Real numbers for this Mac and the recommendation are in
-`docs/phase4-findings.md` (short version: whole-file dedup already gets all of it; chunking found 3.61
-MiB of 34.6 GiB).
+### Where things live
 
-### Faster walk
+| What | Where |
+|---|---|
+| Hash cache | `~/.cache/modelstore/hashes.json` |
+| Operation journal | `~/.cache/modelstore/journal/<run-id>.jsonl` |
+| Global lock | `~/.cache/modelstore/lock` |
+| `analyze` caches | `~/.cache/modelstore/chunks/`, `~/.cache/modelstore/tensors/` |
+| Store objects | `<store>/objects/blake3/<first 2 hex>/<64 hex>` (read-only) |
+| Store registry | `<store>/registry.json` (object hash to size, format, header info, SHA-256 when known, and refs) |
+| Store temp files | `<store>/tmp/` (`.part` files from `pull`, generated Modelfiles) |
 
-The scanner's walk is parallel (`jwalk`): directory reads, prune checks and the per-file `stat` run on a
-thread pool, and the candidates are sorted by path before sniffing, so output is deterministic. Prune
-list, no symlinked-dir following, the dataless/iCloud skip, `--min-size` before opening and the stats
-counters are unchanged. On this Mac's `$HOME` (about 2.57 M entries) the walk went from about 65 s to
-about 13 s. The original single-threaded walker is kept (`walker::walk_sequential`) as the test oracle
-and behind the hidden `--sequential-walk` flag for comparisons.
+`registry.json` is written atomically (temp file, fsync, rename, fsync of the directory). A crash leaves the old registry, and a corrupt one is reported as an error, never silently replaced by an empty one.
 
-## Roadmap
+## Findings and design notes
 
-- **Phase 0, measure** (done): survey what is on the machine, see `docs/phase0-findings.md`.
-- **Phase 1, report** (done): read-only content-sniffing scanner and report.
-- **Phase 2, safe dedup** (done): dry-run by default, an operation journal and undo.
-  Replace duplicates with APFS clones (`clonefile`) or Linux reflinks (`FICLONE`), optionally
-  hard links. Never across filesystems. See below and `docs/phase2-notes.md`.
-- **Phase 3, shared content-addressed store + `pull`** (done): one store keyed by content
-  hash that apps point into (`store import/ls/verify/gc`), `link` to LM Studio, Ollama and any path,
-  and `pull hf:...` to fetch a model once for all apps. See above and `docs/phase3-notes.md`.
-- **Phase 4, similarity analysis** (this milestone): `analyze` measures chunk-level and tensor-level
-  sharing without building a chunk store. Finding: not worth building on this machine, see
-  `docs/phase4-findings.md`.
+These documents record measurements and decisions made during development. Some are dated to the machine they were run on.
 
-## Tests
+- [docs/phase0-findings.md](docs/phase0-findings.md): the survey that motivated the tool, including why detection is generic rather than per app, and an incomplete Hugging Face download holding space no app could use.
+- [docs/phase2-notes.md](docs/phase2-notes.md): real dry-run and apply output for `dedup`, `undo` and `clean --partial`, and which paths were not exercised for real.
+- [docs/phase3-notes.md](docs/phase3-notes.md): the store, `link` and `pull` design decisions, a worked demo, and the assumptions about the Hugging Face API and Ollama that were not verified against the real services.
+- [docs/phase4-findings.md](docs/phase4-findings.md): why there is no chunk store. On a 34.6 GiB set of 12 files, chunk-level dedup would have saved 3.61 MiB (0.01%) and tensor-level dedup nothing, so whole-file dedup already captures everything. It also records the walk speed-up from a parallel walker (about 65 s to 13 s on 2.5 million entries). The caveat is one machine and 12 files; a disk with many near-copies of one base model in the same precision could change the answer, and `analyze` will tell you.
 
-`cargo test` is hermetic (tempdirs and tiny synthetic files, no real models). Phase 2 tests run real
-clones on the temp dir (APFS); clone support, device ids, free space and the Trash go through a small
-`Ops` trait so tests can fake them, and `txn::CrashPoint` simulates a crash before or after the swap.
-Phase 3 tests (`src/store/tests.rs`) add a mocked `OllamaCli`, a faked device id, and `pull` against a
-local `tiny_http` server (no real network): happy path, Range resume, SHA-256 mismatch, free-space
-refusal, token handling, and the registry's crash-safe write.
+## Limitations and roadmap
+
+Not done or not verified:
+
+- **Linux reflinks on real hardware.** The `FICLONE` path is written but has never run on a real Btrfs or XFS volume.
+- **Hard-link mode on a real second filesystem** has not been exercised.
+- **`pull` against the real Hugging Face service.** It was tested only against a local fake server. The API field names it relies on (`siblings`, `rfilename`, `lfs.sha256`, the `x-linked-etag` header) come from the public API as understood, not from a live check. Gated and private repositories (`HF_TOKEN`) have not been tried.
+- **`link --to ollama` against a real Ollama.** The real `ollama` binary was never run. That `ollama create` accepts `FROM` with an extension-less GGUF path, and that the resulting blob is named `blobs/sha256-<sha256 of the file>`, is assumed.
+- **`clean --partial --apply`** has been tested with a mocked Trash only.
+- **LM Studio and llama.cpp** were not installed on the development machine, so those plugins are tested against synthetic layouts.
+- **Directory models (Core ML)** are reported but never touched by `dedup`.
+- **One keeper per group.** Copies on a different filesystem than the keeper are skipped rather than given their own keeper.
+- **No chunk-level or tensor-level store**, by decision (see the Phase 4 findings).
+- **Reclaimed bytes are the logical size** of each replaced file; `df` shows the real gain once the old blocks are freed.
+- **Windows** is not supported.
+- Quantized GGUF variants of one model (Q4_K_M against Q8_0) share no bytes, so they are not duplicates and are not deduplicated. The `same-model-different-bytes` status is a name-based hint only.
+
+Possible future work: more app plugins (Jan, GPT4All, ComfyUI), a Hugging Face cache link target if a stable layout contract appears, and re-running `analyze` on disks with many fine-tunes of one base model.
+
+## Development
+
+```sh
+cargo build --release
+cargo test --release
+```
+
+The tests are hermetic: temporary directories and tiny synthetic files, no real models and no network. Clone support, device ids, free space and the Trash go through a small `Ops` trait so tests can fake them, `txn::CrashPoint` simulates a crash before or after the swap, `OllamaCli` and `HfClient` are mocked, and `pull` is tested against a local in-process HTTP server (happy path, `Range` resume, SHA-256 mismatch, free-space refusal, token handling).
+
+Project layout:
+
+```
+src/main.rs        clap CLI and command dispatch
+src/walker.rs      parallel walk, pruning, dataless/iCloud skip
+src/sniff.rs       format detection by magic bytes
+src/formats/       GGUF and safetensors header parsing
+src/sources/       app plugins: ollama, huggingface, lmstudio, llamacpp
+src/hashing.rs     BLAKE3 hashing and the hash cache
+src/inventory.rs   walk + sniff + annotate + hash into one inventory
+src/dedup.rs       grouping, keeper rule, per-target plan and apply
+src/txn.rs         journaled atomic swap and crash recovery
+src/journal.rs     operation journal (jsonl, fsynced)
+src/lock.rs        global flock
+src/ops.rs         clone, device id, free space, Trash behind a trait
+src/undo.rs        undo of dedup, import and link runs
+src/clean.rs       partial-download cleanup
+src/store/         content-addressed store: import, ls/verify/gc, link, pull, registry
+src/ollama.rs      OllamaCli trait (wraps `ollama create`)
+src/analyze/       chunk-level (FastCDC) and tensor-level similarity analysis
+src/progress.rs    live progress on stderr
+docs/              findings and design notes
+```
+
+## License
+
+MIT licensed. See [`LICENSE`](LICENSE).
