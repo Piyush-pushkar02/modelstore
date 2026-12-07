@@ -1,4 +1,5 @@
 //! BLAKE3 hashing with a persistent cache keyed by (dev, inode, size, mtime_ns).
+use crate::progress::Progress;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -67,10 +68,39 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+/// Bytes fed to BLAKE3 between progress callbacks.
+const PROGRESS_CHUNK: usize = 64 << 20;
+
+/// Same digest as `hash_file`, but feeds the mapped file in chunks and reports each chunk's size, so a
+/// progress bar moves while one huge file is read. (Safety-critical re-hash paths keep using `hash_file`.)
+fn hash_file_chunked(path: &Path, chunk: usize, on_bytes: &dyn Fn(u64)) -> std::io::Result<String> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut h = blake3::Hasher::new();
+    if len > 0 {
+        // SAFETY: same contract as blake3's own `update_mmap`: the file must not be truncated while mapped.
+        let m = unsafe { memmap2::Mmap::map(&f)? };
+        for c in m.chunks(chunk) {
+            h.update_rayon(c);
+            on_bytes(c.len() as u64);
+        }
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
 /// Hash the given files (cache first, misses in parallel). Result aligns with `jobs`.
 pub fn hash_many(
     jobs: &[(PathBuf, FileKey)],
     cache: &mut HashCache,
+) -> (Vec<Option<String>>, HashStats, Vec<String>) {
+    hash_many_with(jobs, cache, &Progress::off())
+}
+
+/// `hash_many` reporting bytes read and cache hits to `progress`.
+pub fn hash_many_with(
+    jobs: &[(PathBuf, FileKey)],
+    cache: &mut HashCache,
+    progress: &Progress,
 ) -> (Vec<Option<String>>, HashStats, Vec<String>) {
     let start = Instant::now();
     let mut out: Vec<Option<String>> = vec![None; jobs.len()];
@@ -85,8 +115,23 @@ pub fn hash_many(
             None => misses.push(i),
         }
     }
-    let results: Vec<(usize, std::io::Result<String>)> =
-        misses.par_iter().map(|&i| (i, hash_file(&jobs[i].0))).collect();
+    let live = progress.is_live() && !jobs.is_empty();
+    if live {
+        progress.hash_start(jobs.len() as u64, misses.iter().map(|&i| jobs[i].1.size).sum(), stats.cache_hits as u64);
+    }
+    let results: Vec<(usize, std::io::Result<String>)> = misses
+        .par_iter()
+        .map(|&i| {
+            let r = if live {
+                let r = hash_file_chunked(&jobs[i].0, PROGRESS_CHUNK, &|n| progress.hash_inc(n));
+                progress.hash_file_done();
+                r
+            } else {
+                hash_file(&jobs[i].0)
+            };
+            (i, r)
+        })
+        .collect();
     let mut warnings = Vec::new();
     for (i, r) in results {
         match r {
@@ -130,5 +175,23 @@ mod tests {
         assert_eq!((s2.hashed_files, s2.cache_hits), (0, 1));
         assert_eq!(h1, h2);
         assert_eq!(h1[0].as_deref(), Some(blake3::hash(b"hello").to_hex().as_str()));
+    }
+
+    #[test]
+    fn chunked_hash_equals_plain_hash_and_reports_every_byte() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("big.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let h = hash_file_chunked(&f, 4096, &|n| {
+            seen.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap();
+        assert_eq!(h, hash_file(&f).unwrap());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), data.len() as u64);
+        let e = d.path().join("empty");
+        std::fs::write(&e, b"").unwrap();
+        assert_eq!(hash_file_chunked(&e, 4096, &|_| {}).unwrap(), blake3::hash(b"").to_hex().to_string());
     }
 }

@@ -1,7 +1,8 @@
 //! Physical files found by the generic core, annotated by optional source plugins,
 //! then size-bucketed and hashed to find exact duplicates.
 use crate::formats::ModelInfo;
-use crate::hashing::{hash_many, FileKey, HashCache, HashStats};
+use crate::hashing::{hash_many_with, FileKey, HashCache, HashStats};
+use crate::progress::Progress;
 use crate::sources::{Partial, Reference};
 use crate::walker::{WalkStats, Walked};
 use serde::Serialize;
@@ -89,7 +90,13 @@ impl Inventory {
     }
 
     /// Size-bucket, hash colliding sizes (or all), group exact duplicates.
+    #[cfg(test)]
     pub fn finish(&mut self, hash_all: bool, cache: &mut HashCache) {
+        self.finish_with(hash_all, cache, &Progress::off())
+    }
+
+    /// `finish` with live progress for the hash phase.
+    pub fn finish_with(&mut self, hash_all: bool, cache: &mut HashCache, progress: &Progress) {
         // An incomplete download is reported as partial-download, not as a model file.
         let mut incomplete: HashSet<(u64, u64)> = HashSet::new();
         for p in &self.partials {
@@ -121,7 +128,11 @@ impl Inventory {
                 (f.canonical.clone(), FileKey { dev: f.dev, ino: f.ino, size: f.size, mtime_ns: f.mtime_ns })
             })
             .collect();
-        let (hashes, stats, hw) = hash_many(&jobs, cache);
+        let candidates = by_size.values().map(Vec::len).sum::<usize>();
+        let (hashes, stats, hw) = hash_many_with(&jobs, cache, progress);
+        if progress.is_live() && !jobs.is_empty() {
+            progress.hash_end(stats.hashed_files, stats.hashed_bytes, stats.cache_hits, candidates - jobs.len());
+        }
         self.hash_stats = stats;
         self.warnings.extend(hw);
         for (&i, h) in to_hash.iter().zip(hashes) {

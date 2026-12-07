@@ -1,6 +1,7 @@
 //! Generic core: walk roots, stat-qualify by size, sniff by content. Knows nothing about apps.
 use crate::formats;
 use crate::inventory::PhysFile;
+use crate::progress::Progress;
 use crate::sniff;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -164,8 +165,15 @@ fn finish_walk(mut files: Vec<PhysFile>, mut unknown_large: Vec<(PathBuf, u64)>,
 /// so the result does not depend on thread timing. Same semantics as `walk_sequential`: prune list,
 /// symlinked directories never followed, dataless files skipped, `--min-size` filtered before any file
 /// is opened, same counters.
+#[cfg(test)]
 pub fn walk(cfg: &WalkConfig) -> Walked {
+    walk_with(cfg, &Progress::off())
+}
+
+/// `walk` reporting live counts to `progress`.
+pub fn walk_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
     let start = Instant::now();
+    progress.walk_start();
     let mut stats = WalkStats::default();
     let pruned = Arc::new(AtomicU64::new(0));
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 2;
@@ -242,15 +250,24 @@ pub fn walk(cfg: &WalkConfig) -> Walked {
                 }
             };
             stats.entries += 1;
+            let is_dir = e.file_type().is_dir();
+            progress.walk_entry(is_dir);
+            if is_dir && e.depth <= 1 {
+                progress.walk_root(&e.path());
+            }
             if e.read_children_error.is_some() {
                 stats.errors += 1;
             }
             match std::mem::take(&mut e.client_state) {
                 Item::None => {}
                 Item::Error => stats.errors += 1,
-                Item::File(md) => cands.push((e.path(), md, false)),
+                Item::File(md) => {
+                    progress.walk_candidate(md.len());
+                    cands.push((e.path(), md, false));
+                }
                 Item::Coreml(total, md) => {
                     let p = e.path();
+                    progress.walk_candidate(total);
                     coreml_size.insert(p.clone(), total);
                     cands.push((p, md, true));
                 }
@@ -259,12 +276,15 @@ pub fn walk(cfg: &WalkConfig) -> Walked {
     }
     stats.pruned_dirs = pruned.load(Ordering::Relaxed);
     cands.sort_by(|a, b| a.0.cmp(&b.0));
+    progress.walk_end();
+    progress.sniff_start(cands.len() as u64);
 
     let mut files: Vec<PhysFile> = Vec::new();
     let mut index: HashMap<(u64, u64), usize> = HashMap::new();
     let mut unknown_keys: HashSet<(u64, u64)> = HashSet::new();
     let mut unknown_large = Vec::new();
     for (path, md, is_coreml) in cands {
+        progress.sniff_inc();
         stats.candidates += 1;
         let key = (md.dev(), md.ino());
         if is_coreml {
@@ -309,13 +329,22 @@ pub fn walk(cfg: &WalkConfig) -> Walked {
             Err(_) => stats.errors += 1,
         }
     }
-    finish_walk(files, unknown_large, stats, start)
+    let w = finish_walk(files, unknown_large, stats, start);
+    progress.sniff_end(w.files.len() as u64, w.files.iter().map(|f| f.size).sum());
+    w
 }
 
 /// The original single-threaded walker. Kept as the test oracle for `walk` and reachable through the
 /// hidden `--sequential-walk` flag for timing comparisons.
+#[cfg(test)]
 pub fn walk_sequential(cfg: &WalkConfig) -> Walked {
+    walk_sequential_with(cfg, &Progress::off())
+}
+
+/// `walk_sequential` with live counts; the walk and sniff are interleaved, so one phase covers both.
+pub fn walk_sequential_with(cfg: &WalkConfig, progress: &Progress) -> Walked {
     let start = Instant::now();
+    progress.walk_start();
     let mut stats = WalkStats::default();
     let mut files: Vec<PhysFile> = Vec::new();
     let mut index: HashMap<(u64, u64), usize> = HashMap::new();
@@ -335,6 +364,10 @@ pub fn walk_sequential(cfg: &WalkConfig) -> Walked {
             };
             stats.entries += 1;
             let ft = e.file_type();
+            progress.walk_entry(ft.is_dir());
+            if ft.is_dir() && e.depth() <= 1 {
+                progress.walk_root(e.path());
+            }
             let name = e.file_name().to_string_lossy();
             if ft.is_dir() {
                 if e.depth() > 0 && is_pruned(e.path(), &cfg.prune) {
@@ -354,6 +387,7 @@ pub fn walk_sequential(cfg: &WalkConfig) -> Walked {
                         .sum();
                     if total >= cfg.min_size {
                         if let Ok(md) = e.metadata() {
+                            progress.walk_candidate(total);
                             stats.candidates += 1;
                             let mut pf = blank(e.path().to_path_buf(), &md, total, e.path().to_path_buf());
                             pf.is_dir = true;
@@ -389,6 +423,7 @@ pub fn walk_sequential(cfg: &WalkConfig) -> Walked {
             if !md.is_file() || md.len() < cfg.min_size || dataless(&md) {
                 continue;
             }
+            progress.walk_candidate(md.len());
             stats.candidates += 1;
             let key = (md.dev(), md.ino());
             if let Some(&i) = index.get(&key) {
@@ -434,6 +469,8 @@ pub fn walk_sequential(cfg: &WalkConfig) -> Walked {
     }
     unknown_large.sort();
     stats.seconds = start.elapsed().as_secs_f64();
+    progress.walk_end();
+    progress.sniff_end(files.len() as u64, files.iter().map(|f| f.size).sum());
     Walked { files, unknown_large, stats }
 }
 
@@ -623,5 +660,30 @@ mod parallel_tests {
         let w = walk(&cfg(d.path(), 1_000_000));
         assert_eq!(w.stats.opened, 0);
         assert!(w.files.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn live_progress_does_not_change_the_walk_result() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("x/y")).unwrap();
+        let mut g = b"GGUF\x03\0\0\0".to_vec();
+        g.extend([1u8; 40]);
+        std::fs::write(d.path().join("x/y/m"), &g).unwrap();
+        std::fs::write(d.path().join("x/other"), b"not a model").unwrap();
+        let cfg = WalkConfig { roots: vec![d.path().to_path_buf()], min_size: 0, prune: vec![], keep_unknown: true };
+        let off = walk(&cfg);
+        let live = walk_with(&cfg, &Progress::live(false));
+        let seq = walk_sequential_with(&cfg, &Progress::live(false));
+        for w in [&live, &seq] {
+            assert_eq!(w.files.len(), off.files.len());
+            assert_eq!(w.files[0].canonical, off.files[0].canonical);
+            assert_eq!(w.stats.entries, off.stats.entries);
+            assert_eq!(w.stats.candidates, off.stats.candidates);
+        }
     }
 }

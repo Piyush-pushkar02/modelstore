@@ -9,6 +9,7 @@ mod jview;
 mod lock;
 mod ollama;
 mod ops;
+mod progress;
 mod report;
 mod sniff;
 mod sources;
@@ -33,6 +34,10 @@ struct Cli {
     /// One store serves one filesystem: clones cannot cross volumes, so use another --store per drive.
     #[arg(long, global = true, value_name = "DIR")]
     store: Option<PathBuf>,
+    /// Do not draw live progress on stderr. (It is also off when stderr is not a terminal, or TERM=dumb;
+    /// NO_COLOR keeps it but drops the colors.)
+    #[arg(long, global = true)]
+    no_progress: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -245,7 +250,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
     num.trim().parse::<f64>().map(|n| (n * mult) as u64).map_err(|_| format!("bad size '{s}'"))
 }
 
-fn build_inventory(a: &ScanArgs) -> inventory::Inventory {
+fn build_inventory(a: &ScanArgs, progress: &progress::Progress) -> inventory::Inventory {
     let mut roots = a.path.clone();
     if !a.root_only {
         roots.insert(0, sources::home());
@@ -255,7 +260,7 @@ fn build_inventory(a: &ScanArgs) -> inventory::Inventory {
     patterns.extend(a.prune.clone());
     // 1. generic core
     let wc = walker::WalkConfig { roots, min_size: a.min_size, prune: patterns, keep_unknown: a.verbose };
-    let walked = if a.sequential_walk { walker::walk_sequential(&wc) } else { walker::walk(&wc) };
+    let walked = if a.sequential_walk { walker::walk_sequential_with(&wc, progress) } else { walker::walk_with(&wc, progress) };
     let mut inv = inventory::Inventory::from_walk(walked);
     // 2. optional app plugins annotate what the core found
     for src in sources::default_sources() {
@@ -263,7 +268,7 @@ fn build_inventory(a: &ScanArgs) -> inventory::Inventory {
     }
     // 3. size buckets, hashing, duplicates
     let mut cache = hashing::HashCache::load(hashing::HashCache::default_path());
-    inv.finish(a.hash_all, &mut cache);
+    inv.finish_with(a.hash_all, &mut cache, progress);
     if let Err(e) = cache.save() {
         eprintln!("warning: could not save hash cache: {e}");
     }
@@ -284,12 +289,13 @@ fn main() -> Result<()> {
     let real = ops::RealOps;
     let cli = Cli::parse();
     let store = store::Store::resolve(cli.store.clone());
+    let progress = progress::Progress::auto(cli.no_progress);
     match cli.cmd {
         Cmd::Scan(a) => {
             if a.root_only && a.path.is_empty() {
                 bail!("--root-only needs at least one --path");
             }
-            let inv = build_inventory(&a);
+            let inv = build_inventory(&a, &progress);
             let rep = report::build(&inv);
             if a.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -307,7 +313,7 @@ fn main() -> Result<()> {
                     bail!("--root-only needs at least one --path");
                 }
                 scan.hash_all = true;
-                let inv = build_inventory(&scan);
+                let inv = build_inventory(&scan, &progress);
                 eprintln!("scan + hash: {:.1}s ({} files)", t0.elapsed().as_secs_f64(), inv.files.len());
                 analyze::run(analyze::files_from_inventory(&inv), None, &cfg)?
             } else {
@@ -345,7 +351,7 @@ fn main() -> Result<()> {
                 bail!("--root-only needs at least one --path");
             }
             let _lock = if apply { Some(lock_and_recover(&env)?) } else { None };
-            let inv = build_inventory(&scan);
+            let inv = build_inventory(&scan, &progress);
             let mut plan = dedup::build_plan(&inv, &env, &real, allow_hardlink, scan.min_size);
             if apply {
                 dedup::apply(&mut plan, &env, &real, &dedup::ApplyOptions { trust_cache, crash: None })?;
@@ -397,7 +403,7 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Cmd::Store { cmd } => store_cmd(cmd, &store, &env, &real)?,
+        Cmd::Store { cmd } => store_cmd(cmd, &store, &env, &real, &progress)?,
         Cmd::Link { query, to, publisher, repo, name, apply, json } => {
             let target = store::link::parse_target(&to)?;
             let _lock = if apply { Some(lock_and_recover(&env)?) } else { None };
@@ -472,7 +478,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn store_cmd(cmd: StoreCmd, store: &store::Store, env: &journal::Env, real: &ops::RealOps) -> Result<()> {
+fn store_cmd(cmd: StoreCmd, store: &store::Store, env: &journal::Env, real: &ops::RealOps, progress: &progress::Progress) -> Result<()> {
     match cmd {
         StoreCmd::Import { mut scan, paths, apply, trust_cache } => {
             if !paths.is_empty() {
@@ -485,7 +491,7 @@ fn store_cmd(cmd: StoreCmd, store: &store::Store, env: &journal::Env, real: &ops
             scan.hash_all = true;
             let _lock = if apply { Some(lock_and_recover(env)?) } else { None };
             let mut reg = store.load()?;
-            let inv = build_inventory(&scan);
+            let inv = build_inventory(&scan, progress);
             let mut plan = store::import::plan(&inv, store, &reg, real);
             if apply {
                 store::import::apply(&mut plan, store, &mut reg, env, real, &store::import::ImportOptions { trust_cache, crash: None })?;
